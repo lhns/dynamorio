@@ -3206,6 +3206,11 @@ os_clone_pre(dcontext_t *dcontext)
     os_swap_dr_tls(dcontext, true /*to app*/);
 }
 
+#ifdef LINUX
+static void
+vfork_wait_end(dcontext_t *dcontext);
+#endif
+
 /* This is called from d_r_dispatch prior to post_system_call() and after
  * cloning a client thread in dr_create_client_thread. Hence os_clone_post is
  * used for app threads as well as client threads. Do not add anything that
@@ -3215,6 +3220,12 @@ void
 os_clone_post(dcontext_t *dcontext)
 {
     os_swap_dr_tls(dcontext, false /*to DR*/);
+#ifdef LINUX
+    /* Before the signals blocked for the clone arrive: an exit that abandoned us in
+     * vfork has dropped our record.
+     */
+    vfork_wait_end(dcontext);
+#endif
     signal_clone_unblock(dcontext);
 }
 
@@ -7988,11 +7999,12 @@ handle_clone_pre(dcontext_t *dcontext)
         }
         if (TESTANY(CLONE_VFORK, flags))
             vfork_child_claim(dcontext, crec, flags);
-        /* Not for vfork: an exit may abandon the parent there (os_thread_abandon_in_vfork()),
-         * and it then relies on getting a signal.
+        /* A vfork child too: a signal before its signal state exists would take the
+         * default action, killing it even if the app ignores or handles the signal.  A
+         * parent an exit abandons in vfork needs no signal to exit: vfork_wait_end() ends
+         * it, and it still takes the suspend signal.
          */
-        if (!TESTANY(CLONE_VFORK, flags))
-            signal_clone_block(dcontext, crec);
+        signal_clone_block(dcontext, crec);
         os_clone_pre(dcontext);
         os_new_thread_pre();
     } else {
