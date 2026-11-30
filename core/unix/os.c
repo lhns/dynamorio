@@ -3099,40 +3099,33 @@ os_new_thread_inited(void *clone_record)
 /* A vfork child can be killed anywhere, and DR's locks do not survive their owner.  While
  * one runs, the locks taken on its dstack are counted (VFORK_LOCK_NOTE in utils.c), so
  * that its parent can tell whether it died holding one.  Not counted: its signal stack,
- * and DR's exit once it is in it (vfork_child_exiting()).
+ * and DR's exit once it is in it (vfork_child_exiting()).  A SIGKILL the app sends it
+ * waits until it holds none (vfork_child_kill_gate()).
  */
 #    define VFORK_WATCH_SLOTS 8
 typedef struct {
     byte *volatile dstack;
     volatile int held;
     /* It went into DR's own exit, which unlocks off its dstack: the count is void. */
-    volatile bool exiting;
+    volatile int exiting;
+    /* The child's id, stored before its first lock (os_new_thread_setup()). */
+    volatile int tid;
+    /* Set before the app SIGKILLs the child: it takes no new lock from then on. */
+    volatile int stop;
+    /* The child waits for its death, holding no lock (vfork_child_stopped()). */
+    volatile int parked;
 } vfork_watch_t;
 DECLARE_NEVERPROT_VAR(volatile int vfork_children_watched, 0);
 DECLARE_NEVERPROT_VAR(static vfork_watch_t vfork_watch[VFORK_WATCH_SLOTS], { { 0 } });
 /* The status a process ends with when a vfork child died holding a DR lock. */
 #    define VFORK_CHILD_KILLED_EXIT 89
+/* How long a SIGKILL of a vfork child waits for it to leave DR's locks or its exit. */
+#    define VFORK_KILL_WAIT_MS 1000
+/* Pauses a vfork child stopped for its SIGKILL waits for it before it goes on anyway. */
+#    define VFORK_STOP_SPINS (1 << 28)
 
-/* Raised before an acquire and dropped after a release: no syscall, as some locks
- * forbid one.
- */
-void
-vfork_child_lock_note(int delta)
-{
-    byte *sp;
-    int i;
-    GET_STACK_PTR(sp);
-    for (i = 0; i < VFORK_WATCH_SLOTS; i++) {
-        byte *top = vfork_watch[i].dstack;
-        if (top != NULL && sp < top && sp >= top - DYNAMORIO_STACK_SIZE) {
-            vfork_watch[i].held += delta;
-            return;
-        }
-    }
-}
-
-void
-vfork_child_exiting(void)
+static int
+vfork_watch_slot_of_sp(void)
 {
     byte *sp;
     int i;
@@ -3140,8 +3133,111 @@ vfork_child_exiting(void)
     for (i = 0; i < VFORK_WATCH_SLOTS; i++) {
         byte *top = vfork_watch[i].dstack;
         if (top != NULL && sp < top && sp >= top - DYNAMORIO_STACK_SIZE)
-            vfork_watch[i].exiting = true;
+            return i;
     }
+    return -1;
+}
+
+/* A child about to be SIGKILLed, holding no lock: waits for its death.  No syscall. */
+static void
+vfork_child_stopped(int i)
+{
+    vfork_watch[i].parked = 1;
+    for (int spin = 0; spin < VFORK_STOP_SPINS && vfork_watch[i].stop; spin++)
+        SPINLOCK_PAUSE();
+    /* Not killed after all (the sender failed or died): go on. */
+    vfork_watch[i].stop = 0;
+    vfork_watch[i].parked = 0;
+}
+
+/* Raised before an acquire and dropped after a release: no syscall, as some locks
+ * forbid one.  A child about to be SIGKILLed takes no lock while it holds none: it
+ * waits for its death instead, so that it dies holding nothing.
+ */
+void
+vfork_child_lock_note(int delta)
+{
+    int i = vfork_watch_slot_of_sp();
+    if (i < 0)
+        return;
+    if (delta < 0) {
+        vfork_watch[i].held += delta;
+        return;
+    }
+    while (true) {
+        /* A full barrier between raising held and reading stop, paired with
+         * vfork_child_kill_gate()'s between setting stop and reading held.
+         */
+        ATOMIC_ADD(int, vfork_watch[i].held, delta);
+        if (!vfork_watch[i].stop || vfork_watch[i].held > delta)
+            return;
+        ATOMIC_ADD(int, vfork_watch[i].held, -delta);
+        vfork_child_stopped(i);
+    }
+}
+
+/* The app is about to SIGKILL target.  If it is a vfork child we watch, which shares our
+ * memory, waits until it holds none of DR's locks and stops it taking one, or until it
+ * is gone if it is in DR's exit, so that its death leaves DR's state whole.  Bounded by
+ * VFORK_KILL_WAIT_MS.  A SIGKILL from another process is not seen here: one landing
+ * while the child holds a lock still ends the process (see
+ * cleanup_after_vfork_child_death()).
+ */
+void
+vfork_child_kill_gate(thread_id_t target)
+{
+    uint64 deadline;
+    int i;
+    if (vfork_children_watched == 0 || target <= 0)
+        return;
+    deadline = query_time_millis() + VFORK_KILL_WAIT_MS;
+    for (i = 0; i < VFORK_WATCH_SLOTS; i++) {
+        byte *top = vfork_watch[i].dstack;
+        if (top == NULL)
+            continue;
+        /* A child not yet in its setup holds nothing, but it may be the target. */
+        while (vfork_watch[i].tid == 0 && vfork_watch[i].dstack == top &&
+               query_time_millis() < deadline)
+            os_thread_yield();
+        if (vfork_watch[i].tid != (int)target || vfork_watch[i].dstack != top)
+            continue;
+        /* A full barrier between setting stop and reading held and exiting, paired
+         * with the child's.
+         */
+        atomic_exchange_int(&vfork_watch[i].stop, 1);
+        while (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
+               (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
+               query_time_millis() < deadline)
+            os_thread_yield();
+        return;
+    }
+}
+
+/* A new thread, before its first lock: a vfork child we watch records its id. */
+void
+os_new_thread_setup(void *clone_record)
+{
+    int i;
+    if (get_clone_record_vfork_counted(clone_record) == NULL)
+        return;
+    i = vfork_watch_slot_of_sp();
+    if (i >= 0)
+        atomic_exchange_int(&vfork_watch[i].tid, (int)get_sys_thread_id());
+}
+
+void
+vfork_child_exiting(void)
+{
+    int i = vfork_watch_slot_of_sp();
+    if (i < 0)
+        return;
+    /* Before its exit's first lock.  A full barrier between setting exiting and reading
+     * stop, paired with vfork_child_kill_gate()'s: either the sender waits for the
+     * exit to finish, or the child waits here for its death.
+     */
+    atomic_exchange_int(&vfork_watch[i].exiting, 1);
+    if (vfork_watch[i].stop && vfork_watch[i].held == 0)
+        vfork_child_stopped(i);
 }
 
 /* held: the locks the child starts with. Returns the slot, or -1 if all are taken. */
@@ -3154,7 +3250,10 @@ vfork_watch_begin(byte *dstack, int held)
             atomic_compare_exchange_ptr((ptr_uint_t *)&vfork_watch[i].dstack, 0,
                                         (ptr_uint_t)dstack)) {
             vfork_watch[i].held = held;
-            vfork_watch[i].exiting = false;
+            vfork_watch[i].exiting = 0;
+            vfork_watch[i].tid = 0;
+            vfork_watch[i].stop = 0;
+            vfork_watch[i].parked = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -3168,6 +3267,7 @@ vfork_watch_end(int slot)
 {
     int held = vfork_watch[slot].exiting ? 0 : vfork_watch[slot].held;
     ATOMIC_DEC(int, vfork_children_watched);
+    vfork_watch[slot].tid = 0;
     vfork_watch[slot].dstack = NULL;
     return held;
 }
@@ -8677,6 +8777,10 @@ pre_system_call(dcontext_t *dcontext)
         if (pid == get_process_id() || pid == 0 || pid == -get_process_group_id()) {
             handle_self_signal(dcontext, sig);
         }
+#ifdef LINUX
+        if (sig == SIGKILL)
+            vfork_child_kill_gate(pid);
+#endif
         break;
     }
 #if defined(SYS_tkill)
@@ -8692,6 +8796,10 @@ pre_system_call(dcontext_t *dcontext)
         if (tid == d_r_get_thread_id()) {
             handle_self_signal(dcontext, sig);
         }
+#    ifdef LINUX
+        if (sig == SIGKILL)
+            vfork_child_kill_gate(tid);
+#    endif
         break;
     }
 #endif
@@ -8716,6 +8824,10 @@ pre_system_call(dcontext_t *dcontext)
         if ((tgid == -1 || tgid == get_process_id()) && tid == d_r_get_thread_id()) {
             handle_self_signal(dcontext, sig);
         }
+#    ifdef LINUX
+        if (sig == SIGKILL)
+            vfork_child_kill_gate(tid);
+#    endif
         break;
     }
 #endif
