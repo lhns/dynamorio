@@ -7192,12 +7192,12 @@ terminate_via_kill(dcontext_t *dcontext)
     os_end_process_first(dcontext, (int)dcontext->sys_param0, 0);
     bool exit_process = is_last_thread_group();
     if (!exit_process) {
-        /* XXX: a group ending while a vfork child shares our memory still gives the
-         * default action first, as before: deferring it there hangs the exit of the
-         * other threads, which the early default action had cut short (plan.md).
+        /* A vfork child shares our memory: the group's other threads must be gone,
+         * holding none of our locks, before the kernel ends it.  Until then our handler
+         * stays, for the faults DR takes on purpose.
          */
-        set_exit_signal_action((int)dcontext->sys_param0);
         exit_other_threads_in_group(false /*no valid mcontext*/);
+        set_exit_signal_action((int)dcontext->sys_param0);
     } else {
         exit_kill_signal = (int)dcontext->sys_param0;
         /* A process exit already done will not reach signal_fast_exit() again. */
@@ -7344,13 +7344,8 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
         /* A signal that ends the process gets its default action only once every
          * other thread is gone (see signal_fast_exit()).
          */
-        if ((default_action[sig] != DEFAULT_TERMINATE &&
-             default_action[sig] != DEFAULT_TERMINATE_CORE) ||
-            /* See terminate_via_kill() for a vfork child sharing our memory.  No
-             * is_last_thread_group() here: we can be couldbelinking, and it takes
-             * thread_initexit_lock.
-             */
-            IF_LINUX_ELSE(vfork_children_watched != 0, false)) {
+        if (default_action[sig] != DEFAULT_TERMINATE &&
+            default_action[sig] != DEFAULT_TERMINATE_CORE) {
             DEBUG_DECLARE(bool ok =)
             set_default_signal_action(sig);
             ASSERT(ok);
