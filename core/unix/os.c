@@ -1542,17 +1542,11 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status)
     int me = (int)get_sys_thread_id();
     if (get_process_id() != pid_cached || process_end_tid == me)
         return;
-    /* XXX: no new claim while a vfork child runs: there a group exit hangs (plan.md).
-     * A claim already taken is still waited for.
-     */
-    if (IF_LINUX_ELSE(vfork_children_watched == 0, true) &&
-        atomic_compare_exchange_int(&process_end_tid, 0, me)) {
+    if (atomic_compare_exchange_int(&process_end_tid, 0, me)) {
         process_end_signal = sig;
         process_end_status = status;
         return;
     }
-    if (process_end_tid == 0)
-        return;
     LOG(THREAD, LOG_SYSCALLS, 1, "thread %d ends the process: waiting for it\n",
         process_end_tid);
     if (is_couldbelinking(dcontext))
@@ -1561,6 +1555,16 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status)
         check_wait_at_safe_spot(dcontext, THREAD_SYNCH_NO_LOCKS_NO_XFER);
         os_thread_yield();
     }
+}
+
+/* True once a thread of our group has claimed its end (os_end_process_first()).  A new
+ * thread then must not run: with a vfork child sharing our memory, the kernel ends the
+ * group with whatever DR locks its threads hold, and the child would wait on them.
+ */
+bool
+os_group_ending(void)
+{
+    return process_end_tid != 0 && get_process_id() == pid_cached;
 }
 
 /* Called by a thread about to end itself after the exit: if it is the one ending the
@@ -7264,21 +7268,21 @@ is_last_thread_group(void)
     return last;
 }
 
-/* Terminates and cleans up the other threads of our group, for a group exit that leaves
- * DR running for another group.
- */
-void
-exit_other_threads_in_group(bool valid_mcontext)
+/* One pass of exit_other_threads_in_group(): returns whether it found another thread. */
+static bool
+exit_other_threads_in_group_pass(bool valid_mcontext)
 {
     process_id_t mypid = get_process_id();
     thread_id_t myid = d_r_get_thread_id();
     thread_record_t **threads;
     int num_threads, i;
+    bool others = false;
     DEBUG_DECLARE(thread_synch_result_t synch_res;)
-    d_r_mutex_lock(&thread_initexit_lock);
+    ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
     get_list_of_threads(&threads, &num_threads);
     for (i = 0; i < num_threads; i++) {
         if (threads[i]->id != myid && threads[i]->pid == mypid) {
+            others = true;
             /* See comments in dynamo_process_exit_cleanup(): we terminate
              * to make cleanup easier, but may want to switch to shifting
              * the target thread to a stack-free loop.
@@ -7289,17 +7293,35 @@ exit_other_threads_in_group(bool valid_mcontext)
                                              : THREAD_SYNCH_NO_LOCKS_NO_XFER,
                               THREAD_SYNCH_TERMINATED_AND_CLEANED,
                               THREAD_SYNCH_SUSPEND_FAILURE_IGNORE);
-            /* initexit lock may be released and re-acquired in course of
-             * doing the synch so we may have races where the thread
-             * exits on its own (or new threads appear): we'll live
-             * with those for now.
+            /* The initexit lock may be released and re-acquired in the synch, so the
+             * thread may exit on its own, or new ones appear: the caller's next pass
+             * finds those.
              */
             ASSERT(synch_res == THREAD_SYNCH_RESULT_SUCCESS);
         }
     }
-    d_r_mutex_unlock(&thread_initexit_lock);
     global_heap_free(threads,
                      num_threads * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
+    return others;
+}
+
+/* Terminates and cleans up the other threads of our group, for a group exit that leaves
+ * DR running for another group, as a vfork child does.  Until none is left: a thread past
+ * the check in dynamo_thread_init() when our end was claimed (os_end_process_first())
+ * adds its record later, and the kernel must end the group with none of our locks held,
+ * as the vfork child will need them.
+ */
+void
+exit_other_threads_in_group(bool valid_mcontext)
+{
+    int pass;
+    d_r_mutex_lock(&thread_initexit_lock);
+    /* Bounded, in case a record never goes. */
+    for (pass = 0; pass < 1000; pass++) {
+        if (!exit_other_threads_in_group_pass(valid_mcontext))
+            break;
+    }
+    d_r_mutex_unlock(&thread_initexit_lock);
 }
 
 /* XXX: Discover libc type at runtime and use appropriate stdfile_t variant
@@ -7452,6 +7474,9 @@ handle_exit(dcontext_t *dcontext)
             copy_mcontext(mc, &mcontext);
             mc->pc = SYSCALL_PC(dcontext);
             exit_other_threads_in_group(true /*valid mcontext*/);
+            /* Our group ends with a vfork child alive (signal_end_group()). */
+            if (os_group_ending())
+                signal_end_group(0, (int)sys_param(dcontext, 0));
             copy_mcontext(&mcontext, mc);
         }
     }

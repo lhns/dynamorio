@@ -341,6 +341,8 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status);
 void
 os_end_process_if_claimed(void);
 void
+signal_end_group(int sig, int status);
+void
 signal_thread_init(dcontext_t *dcontext, void *os_data);
 void
 signal_thread_exit(dcontext_t *dcontext, bool other_thread);

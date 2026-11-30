@@ -588,6 +588,8 @@ get_clone_record_vfork_counted(void *record);
 void
 set_clone_record_vfork_counted(void *record, volatile int *claim);
 extern volatile int vfork_children_watched;
+bool
+os_group_ending(void);
 void
 vfork_child_lock_note(int delta);
 void
