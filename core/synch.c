@@ -1016,6 +1016,13 @@ synch_with_thread(thread_id_t id, bool block, bool hold_initexit_lock,
          */
         LOG(THREAD, LOG_SYNCH, 3, "Looping on synch with thread " TIDFMT "\n", id);
         trec = thread_lookup(id);
+#ifdef LINUX
+        if (loop_count == 2000 || loop_count == 100000 || loop_count == 1000000) {
+            DIAGV("@@D %u synch slow t=%d target=%d loops=%u tr=%d exiting=%d/%d\n",
+                  DIAG_MS, DIAG_TID, (int)id, loop_count, trec != NULL,
+                  exiting_thread_count, expect_exiting);
+        }
+#endif
         /* We test the exiting thread count to avoid races between terminate/
          * suspend thread (current thread, though we could be here for other
          * reasons) and an exiting thread (who might no longer be on the all

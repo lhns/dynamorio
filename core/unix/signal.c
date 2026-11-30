@@ -5977,11 +5977,13 @@ main_signal_handler_C(byte *xsp)
          * its process is ending, so the signal (its child's SIGCHLD, or the suspend
          * that found it in vfork) is dropped, as vfork_wait_end() would end it.
          */
+        DIAGV("@@D %u abw exit t=%d sig=%d\n", DIAG_MS, DIAG_TID, sig);
         dynamorio_syscall(SYS_exit, 1, 0);
         ASSERT_NOT_REACHED();
     }
 
     if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV) {
+        DIAGV("@@D %u squelch t=%d\n", DIAG_MS, DIAG_TID);
         /* PR 470957: this is almost certainly a race so just squelch it.
          * We live w/ the risk that it was holding a lock our release-build
          * exit code needs.
@@ -6833,6 +6835,8 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
     thread_sig_info_t *info;
     LOG(THREAD, LOG_ASYNCH, 2, "%s for signal %d in thread " TIDFMT "\n", __FUNCTION__,
         sig, get_sys_thread_id());
+    print_file(STDERR, "@@D %u native t=%d p=%d sig=%d dc=%d started=%d\n", DIAG_MS,
+               DIAG_TID, (int)get_process_id(), sig, dcontext != NULL, dynamo_started);
     if (dcontext != NULL && is_thread_signal_info_initialized(dcontext) &&
         /* For the DR init thread, we don't place the app handlers into signal_info
          * until DR starts running code and is equipped to deliver a managed signal.
@@ -7144,6 +7148,7 @@ static bool exit_keep_action;
 static void
 set_exit_signal_action(int sig)
 {
+    DIAGV("@@D %u dfl t=%d sig=%d keep=%d\n", DIAG_MS, DIAG_TID, sig, exit_keep_action);
     if (!exit_keep_action)
         set_default_signal_action(sig);
 }
@@ -7189,8 +7194,12 @@ terminate_via_kill(dcontext_t *dcontext)
      * ends only ours.  A process exit would also wait for a vfork parent, which the
      * kernel holds until a vfork child is gone.
      */
+    diag_vfw_start();
+    DIAGV("@@D %u kill t=%d p=%d sig=%d w=%d\n", DIAG_MS, DIAG_TID, (int)get_process_id(),
+          (int)dcontext->sys_param0, vfork_children_watched);
     os_end_process_first(dcontext, (int)dcontext->sys_param0, 0);
     bool exit_process = is_last_thread_group();
+    DIAGV("@@D %u kill t=%d last=%d\n", DIAG_MS, DIAG_TID, exit_process);
     if (!exit_process) {
         /* A vfork child shares our memory: the group's other threads must be gone,
          * holding none of our locks, before the kernel ends it.  Until then our handler
@@ -7364,6 +7373,9 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
         }
         if (default_action[sig] == DEFAULT_TERMINATE ||
             default_action[sig] == DEFAULT_TERMINATE_CORE) {
+            diag_vfw_start();
+            DIAGV("@@D %u defact t=%d p=%d sig=%d fd=%d w=%d\n", DIAG_MS, DIAG_TID,
+                  (int)get_process_id(), sig, from_dispatch, vfork_children_watched);
             /* Before any lock: the first to end the process decides how it ends. */
             os_end_process_first(dcontext, sig, 0);
             report_app_problem(dcontext, APPFAULT_CRASH, pc, (byte *)sc->SC_FP,
@@ -9076,6 +9088,7 @@ handle_suspend_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
         else
             app_xsp = (byte *)get_mcontext(dcontext)->xsp;
         LOG(THREAD, LOG_ASYNCH, 2, "handle_suspend_signal: exiting\n");
+        DIAGV("@@D %u termd t=%d\n", DIAG_MS, DIAG_TID);
         ASSERT(app_xsp != NULL);
         notify_and_jmp_without_stack(&ostd->terminated, (byte *)dynamorio_sys_exit,
                                      app_xsp);

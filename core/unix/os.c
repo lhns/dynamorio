@@ -1542,6 +1542,8 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status)
     int me = (int)get_sys_thread_id();
     if (get_process_id() != pid_cached || process_end_tid == me)
         return;
+    DIAGV("@@D %u claim t=%d sig=%d st=%d cur=%d\n", DIAG_MS, me, sig, status,
+          process_end_tid);
     if (atomic_compare_exchange_int(&process_end_tid, 0, me)) {
         process_end_signal = sig;
         process_end_status = status;
@@ -1555,6 +1557,13 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status)
         check_wait_at_safe_spot(dcontext, THREAD_SYNCH_NO_LOCKS_NO_XFER);
         os_thread_yield();
     }
+}
+
+void
+diag_vfw_start(void)
+{
+    if (get_process_id() == pid_cached)
+        diag_vfw_on = 1;
 }
 
 /* True once a thread of our group has claimed its end (os_end_process_first()).  A new
@@ -1596,6 +1605,9 @@ block_cleanup_and_terminate(dcontext_t *dcontext, int sysnum, ptr_uint_t sys_arg
      * We may still receive a suspend signal for synchronization that we may need
      * to reply to (i#2921).
      */
+    if (sysnum != SYS_exit || exitproc)
+    DIAGV("@@D %u bcat t=%d p=%d sys=%d a1=%d a2=%d proc=%d\n", DIAG_MS, DIAG_TID,
+          (int)get_process_id(), sysnum, (int)sys_arg1, (int)sys_arg2, exitproc);
     if (exitproc) {
         os_end_process_first(dcontext, sysnum == SYS_kill ? (int)sys_arg2 : 0,
                              sysnum == SYS_kill ? 0 : (int)sys_arg1);
@@ -3111,6 +3123,7 @@ typedef struct {
     volatile int parked;
 } vfork_watch_t;
 DECLARE_NEVERPROT_VAR(volatile int vfork_children_watched, 0);
+DECLARE_NEVERPROT_VAR(volatile int diag_vfw_on, 0);
 DECLARE_NEVERPROT_VAR(static vfork_watch_t vfork_watch[VFORK_WATCH_SLOTS], { { 0 } });
 /* The status a process ends with when a vfork child died holding a DR lock. */
 #    define VFORK_CHILD_KILLED_EXIT 89
@@ -6585,6 +6598,7 @@ vfork_wait_end(dcontext_t *dcontext)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     if (ostd->vfork_wait != 0 &&
         !atomic_compare_exchange_int(&ostd->vfork_wait, VFORK_WAITING, 0)) {
+        DIAGV("@@D %u vfwe exit t=%d\n", DIAG_MS, DIAG_TID);
         dynamorio_syscall(SYS_exit, 1, 0);
         ASSERT_NOT_REACHED();
     }
@@ -7322,6 +7336,8 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
         /* Beyond the lock taken for it: whatever it held stays held, maybe half
          * updated.  Nothing can be run safely, DR's exit included.
          */
+        DIAGV("@@D %u vfcd t=%d child=%d held=%d init=%d\n", DIAG_MS, DIAG_TID,
+              (int)child, held, init);
         if (held > (init == VFORK_INIT_LOCKED ? 1 : 0)) {
             print_file(STDERR,
                        "<vfork child " PIDFMT " was killed holding a DynamoRIO lock: "
@@ -7391,9 +7407,12 @@ exit_other_threads_in_group_pass(bool valid_mcontext)
     DEBUG_DECLARE(thread_synch_result_t synch_res;)
     ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
     get_list_of_threads(&threads, &num_threads);
+    DIAGV("@@D %u eotg begin t=%d n=%d\n", DIAG_MS, DIAG_TID, num_threads);
     for (i = 0; i < num_threads; i++) {
         if (threads[i]->id != myid && threads[i]->pid == mypid) {
             others = true;
+            uint diag_t0 = DIAG_MS;
+            thread_id_t diag_id = threads[i]->id;
             /* See comments in dynamo_process_exit_cleanup(): we terminate
              * to make cleanup easier, but may want to switch to shifting
              * the target thread to a stack-free loop.
@@ -7409,8 +7428,11 @@ exit_other_threads_in_group_pass(bool valid_mcontext)
              * finds those.
              */
             ASSERT(synch_res == THREAD_SYNCH_RESULT_SUCCESS);
+            DIAGV("@@D %u eotg synch t=%d target=%d ms=%u\n", DIAG_MS, DIAG_TID,
+                  (int)diag_id, DIAG_MS - diag_t0);
         }
     }
+    DIAGV("@@D %u eotg pass end t=%d others=%d\n", DIAG_MS, DIAG_TID, others);
     global_heap_free(threads,
                      num_threads * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
     return others;
@@ -7566,6 +7588,9 @@ handle_exit(dcontext_t *dcontext)
 
     if (dcontext->sys_num == SYSNUM_EXIT_PROCESS) {
         /* Before any lock: the first to end the process decides how it ends. */
+        diag_vfw_start();
+        DIAGV("@@D %u exit_group t=%d p=%d st=%d w=%d\n", DIAG_MS, DIAG_TID,
+              (int)get_process_id(), (int)sys_param(dcontext, 0), vfork_children_watched);
         os_end_process_first(dcontext, 0, (int)sys_param(dcontext, 0));
         /* XXX: we can have races where new threads are created after our
          * check: we'll live with that for now, but the right approach is to
@@ -7575,6 +7600,7 @@ handle_exit(dcontext_t *dcontext)
          * Xref i#94.  Xref PR 541760.
          */
         exit_process = is_last_thread_group();
+        DIAGV("@@D %u exit_group t=%d last=%d\n", DIAG_MS, DIAG_TID, exit_process);
         if (!exit_process) {
             priv_mcontext_t mcontext;
             LOG(THREAD, LOG_TOP | LOG_SYSCALLS, 1,
