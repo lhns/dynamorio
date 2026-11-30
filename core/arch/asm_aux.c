@@ -282,6 +282,9 @@ new_thread_setup(priv_mcontext_t *mc)
 
     /* i#149/PR 403015: clone_record_t is passed via dstack. */
     crec = get_clone_record(mc->xsp);
+#    ifdef LINUX
+    os_new_thread_setup(crec);
+#    endif
     LOG(GLOBAL, LOG_INTERP, 1,
         "new_thread_setup: thread " TIDFMT ", dstack " PFX " clone record " PFX "\n",
         d_r_get_thread_id(), get_clone_record_dstack(crec), crec);
