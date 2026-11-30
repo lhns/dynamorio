@@ -7346,8 +7346,11 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
          */
         if ((default_action[sig] != DEFAULT_TERMINATE &&
              default_action[sig] != DEFAULT_TERMINATE_CORE) ||
-            /* See terminate_via_kill() for a vfork child sharing our memory. */
-            !is_last_thread_group()) {
+            /* See terminate_via_kill() for a vfork child sharing our memory.  No
+             * is_last_thread_group() here: we can be couldbelinking, and it takes
+             * thread_initexit_lock.
+             */
+            IF_LINUX_ELSE(vfork_children_watched != 0, false)) {
             DEBUG_DECLARE(bool ok =)
             set_default_signal_action(sig);
             ASSERT(ok);
