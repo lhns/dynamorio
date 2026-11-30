@@ -440,7 +440,8 @@ bb_exit_shift(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
     } rules[] = { { 8, true }, { 16, true }, { 8, false } };
     uint patch[32], n = 0, offset = 0;
     bool walk = false;
-    for (instr_t *inst = instrlist_first(ilist); inst != NULL; inst = instr_get_next(inst)) {
+    for (instr_t *inst = instrlist_first(ilist); inst != NULL;
+         inst = instr_get_next(inst)) {
         uint len = instr_length(dcontext, inst);
         if (set_offsets)
             inst->offset = offset; /* used by instr_encode */
