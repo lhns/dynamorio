@@ -2301,6 +2301,9 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
     bool dropped_uninit_count = false;
 #endif
     /* synch point so thread creation can be prevented for critical periods */
+#ifdef LINUX
+    DIAGV("@@D %u tinit t=%d p=%d\n", DIAG_MS, DIAG_TID, (int)get_process_id());
+#endif
 #ifdef UNIX
     if (dstack_in != NULL && os_new_thread_init_locked(os_data))
         d_r_mutex_take_over(&thread_initexit_lock);

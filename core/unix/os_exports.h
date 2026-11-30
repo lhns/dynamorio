@@ -588,6 +588,15 @@ get_clone_record_vfork_counted(void *record);
 void
 set_clone_record_vfork_counted(void *record, volatile int *claim);
 extern volatile int vfork_children_watched;
+/* DIAG (lab only) */
+extern volatile int diag_vfw_on;
+#    define DIAGV(...)                                \
+        do {                                         \
+            if (diag_vfw_on)                         \
+                print_file(STDERR, __VA_ARGS__);     \
+        } while (0)
+#    define DIAG_MS ((uint)(query_time_millis() % 100000000))
+#    define DIAG_TID ((int)get_sys_thread_id())
 void
 vfork_child_lock_note(int delta);
 void
