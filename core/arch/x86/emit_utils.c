@@ -479,8 +479,7 @@ bb_exit_shift(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
         static volatile int checked;
         checked++;
         if (old != neu) {
-            print_file(STDERR, "SHIFT-MISMATCH tag " PFX " old %d new %d n %u
-", f->tag,
+            print_file(STDERR, "SHIFT-MISMATCH tag " PFX " old %d new %d n %u\n", f->tag,
                        old, neu, n);
             os_terminate(dcontext, TERMINATE_PROCESS);
         }
