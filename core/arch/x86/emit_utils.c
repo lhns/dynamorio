@@ -381,10 +381,11 @@ insert_jmp_to_ibl(byte *pc, fragment_t *f, linkstub_t *l, cache_pc exit_target,
 
 /* Returns whether every patchable exit offset of bb ilist, placed at start, stays within
  * a cache line, and the first one (every one if all) also within an aligned unit.
+ * A walk per call: only for bbs with more exits than bb_exit_shift() records.
  */
 static bool
-bb_exits_aligned_at(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
-                    cache_pc start, uint unit, bool all)
+bb_exits_aligned_walk(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
+                      cache_pc start, uint unit, bool all)
 {
     instr_t *inst;
     uint offset = 0;
@@ -404,25 +405,59 @@ bb_exits_aligned_at(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
     return true;
 }
 
+/* Returns whether every patchable exit offset, at offsets patch[0..n) from start, stays
+ * within a cache line, and the first one (every one if all) also within an aligned unit.
+ */
+static bool
+bb_exits_aligned_at(cache_pc start, const uint *patch, uint n, uint unit, bool all)
+{
+    for (uint i = 0; i < n; i++) {
+        if (CROSSES_ALIGNMENT(start + patch[i], CTI_PATCH_SIZE, PAD_JMPS_ALIGNMENT))
+            return false;
+        if ((i == 0 || all) && CROSSES_ALIGNMENT(start + patch[i], CTI_PATCH_SIZE, unit))
+            return false;
+    }
+    return true;
+}
+
 /* Returns the start shift below max_shift that keeps a bb's exit offsets aligned, or -1.
  * Within a cache line is not enough on AMD EPYC 9V45: instruction fetch read an offset
  * straddling a 16-byte boundary half old, half new while another thread re-linked it.
  * Bbs are aligned by their start shift, not nops, so every exit within 16 bytes is the
  * goal (always possible for exits 5 bytes apart: cbr, mangled loop), each within an
  * aligned quadword (AMD's atomicity unit) preferred; failing both, at least the first.
+ * The offsets are found in one walk, which also sets each instr's offset if set_offsets:
+ * instr_length() encodes an instr without raw bits, so a walk per candidate shift was a
+ * large part of building a block.
  */
 static int
 bb_exit_shift(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
-              cache_pc starting_pc, int max_shift)
+              cache_pc starting_pc, int max_shift, bool set_offsets)
 {
     static const struct {
         uint unit;
         bool all;
     } rules[] = { { 8, true }, { 16, true }, { 8, false } };
+    uint patch[32], n = 0, offset = 0;
+    bool walk = false;
+    for (instr_t *inst = instrlist_first(ilist); inst != NULL; inst = instr_get_next(inst)) {
+        uint len = instr_length(dcontext, inst);
+        if (set_offsets)
+            inst->offset = offset; /* used by instr_encode */
+        if (instr_is_exit_cti(inst) && is_exit_cti_patchable(dcontext, inst, f->flags)) {
+            if (n < sizeof(patch) / sizeof(patch[0]))
+                patch[n++] = offset + len - CTI_PATCH_SIZE;
+            else
+                walk = true;
+        }
+        offset += len;
+    }
     for (uint r = 0; r < sizeof(rules) / sizeof(rules[0]); r++) {
         for (int s = 0; s < max_shift; s++) {
-            if (bb_exits_aligned_at(dcontext, f, ilist, starting_pc + s, rules[r].unit,
-                                    rules[r].all))
+            if (walk ? bb_exits_aligned_walk(dcontext, f, ilist, starting_pc + s,
+                                             rules[r].unit, rules[r].all)
+                     : bb_exits_aligned_at(starting_pc + s, patch, n, rules[r].unit,
+                                           rules[r].all))
                 return s;
         }
     }
@@ -453,16 +488,9 @@ nop_pad_ilist(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist, bool emit
          * or emitting fell back to the walk below, which must then run again.
          */
         int shift = bb_exit_shift(dcontext, f, ilist, starting_pc,
-                                  emitting ? START_PC_MAX_SHIFT : 1);
-        if (shift >= 0) {
-            for (inst = instrlist_first(ilist); inst != NULL;
-                 inst = instr_get_next(inst)) {
-                if (emitting)
-                    inst->offset = offset; /* used by instr_encode */
-                offset += instr_length(dcontext, inst);
-            }
+                                  emitting ? START_PC_MAX_SHIFT : 1, emitting);
+        if (shift >= 0)
             return (uint)shift;
-        }
         /* No shift keeps every exit within a cache line: the usual walk adds nops. */
     }
 
