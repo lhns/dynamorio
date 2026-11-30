@@ -594,6 +594,10 @@ void
 vfork_child_lock_note(int delta);
 void
 vfork_child_exiting(void);
+void
+vfork_child_kill_gate(thread_id_t target);
+void
+os_new_thread_setup(void *clone_record);
 volatile int *
 get_clone_record_vfork_init(void *record);
 void
