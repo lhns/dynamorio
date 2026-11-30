@@ -1540,15 +1540,19 @@ void
 os_end_process_first(dcontext_t *dcontext, int sig, int status)
 {
     int me = (int)get_sys_thread_id();
-    /* XXX: not while a vfork child runs either: there a group exit hangs (plan.md). */
-    if (get_process_id() != pid_cached IF_LINUX(|| vfork_children_watched != 0) ||
-        process_end_tid == me)
+    if (get_process_id() != pid_cached || process_end_tid == me)
         return;
-    if (atomic_compare_exchange_int(&process_end_tid, 0, me)) {
+    /* XXX: no new claim while a vfork child runs: there a group exit hangs (plan.md).
+     * A claim already taken is still waited for.
+     */
+    if (IF_LINUX_ELSE(vfork_children_watched == 0, true) &&
+        atomic_compare_exchange_int(&process_end_tid, 0, me)) {
         process_end_signal = sig;
         process_end_status = status;
         return;
     }
+    if (process_end_tid == 0)
+        return;
     LOG(THREAD, LOG_SYSCALLS, 1, "thread %d ends the process: waiting for it\n",
         process_end_tid);
     if (is_couldbelinking(dcontext))
