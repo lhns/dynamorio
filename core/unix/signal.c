@@ -7201,7 +7201,7 @@ terminate_via_kill(dcontext_t *dcontext)
     } else {
         exit_kill_signal = (int)dcontext->sys_param0;
         /* A process exit already done will not reach signal_fast_exit() again. */
-        if (dynamo_exited)
+        if (dynamo_exited || os_exit_vfork_window())
             set_exit_signal_action(exit_kill_signal);
     }
     block_cleanup_and_terminate(
@@ -7350,7 +7350,7 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
              * is_last_thread_group() here: we can be couldbelinking, and it takes
              * thread_initexit_lock.
              */
-            IF_LINUX_ELSE(vfork_children_watched != 0, false)) {
+            os_exit_vfork_window()) {
             DEBUG_DECLARE(bool ok =)
             set_default_signal_action(sig);
             ASSERT(ok);
@@ -7464,6 +7464,11 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                      */
                     LOG(THREAD, LOG_ASYNCH, 1, "Raising signal by re-executing\n");
                     dynamo_process_exit();
+                    if (os_exit_vfork_window()) {
+                        /* As before: the default action, and the instruction again. */
+                        set_default_signal_action(sig);
+                        return false;
+                    }
                     /* Re-raise it with its siginfo rather than count on the instruction
                      * faulting again: what it faulted on can be mapped by now.  Blocked
                      * here, it stays pending until our sigreturn unblocks it, and is

@@ -1529,6 +1529,23 @@ os_slow_exit(void)
 static volatile int process_end_tid;
 static int process_end_status;
 static int process_end_signal;
+/* Set once a vfork child is seen running while the process ends. */
+static volatile bool exit_vfork_seen;
+
+/* XXX: while a vfork child shares our memory, a group exit can deadlock with it
+ * (plan.md, the vfork window).  If one runs, or ran since the process began to end,
+ * every exit decision takes the path DR took before: no claim, no wait, the default
+ * action at once and the faulting instruction re-executed.
+ */
+bool
+os_exit_vfork_window(void)
+{
+#ifdef LINUX
+    if (vfork_children_watched != 0)
+        exit_vfork_seen = true;
+#endif
+    return exit_vfork_seen;
+}
 
 /* Natively the first exit_group or fatal signal ends every other thread at once, but
  * our exit takes a while and other threads run on until its synch reaches them.  Only
@@ -1540,24 +1557,18 @@ void
 os_end_process_first(dcontext_t *dcontext, int sig, int status)
 {
     int me = (int)get_sys_thread_id();
-    if (get_process_id() != pid_cached || process_end_tid == me)
+    if (get_process_id() != pid_cached || process_end_tid == me || os_exit_vfork_window())
         return;
-    /* XXX: no new claim while a vfork child runs: there a group exit hangs (plan.md).
-     * A claim already taken is still waited for.
-     */
-    if (IF_LINUX_ELSE(vfork_children_watched == 0, true) &&
-        atomic_compare_exchange_int(&process_end_tid, 0, me)) {
+    if (atomic_compare_exchange_int(&process_end_tid, 0, me)) {
         process_end_signal = sig;
         process_end_status = status;
         return;
     }
-    if (process_end_tid == 0)
-        return;
     LOG(THREAD, LOG_SYSCALLS, 1, "thread %d ends the process: waiting for it\n",
         process_end_tid);
     if (is_couldbelinking(dcontext))
         enter_nolinking(dcontext, NULL, false);
-    while (true) {
+    while (!os_exit_vfork_window()) {
         check_wait_at_safe_spot(dcontext, THREAD_SYNCH_NO_LOCKS_NO_XFER);
         os_thread_yield();
     }
@@ -2931,6 +2942,7 @@ os_fork_init(dcontext_t *dcontext)
     pid_cached = get_process_id();
     /* A claim to end the parent (os_end_process_first()) is not ours. */
     process_end_tid = 0;
+    exit_vfork_seen = false;
     get_application_pid_helper(true);
     get_application_name_helper(true, true /* not important */);
 
@@ -3147,6 +3159,8 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_watch[i].held = held;
             vfork_watch[i].exiting = false;
             ATOMIC_INC(int, vfork_children_watched);
+            if (process_end_tid != 0)
+                exit_vfork_seen = true;
             return i;
         }
     }
