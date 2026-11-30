@@ -7160,6 +7160,26 @@ signal_fast_exit(void)
         set_exit_signal_action(exit_kill_signal);
 }
 
+/* Ends our group, which a vfork child outlives, once its other threads are gone
+ * (exit_other_threads_in_group()): with sig, as its default action, or else status.
+ * Without our own cleanup, as the kernel ends us anyway: our record keeps the child from
+ * taking itself for the last group, whose exit would tear DR down under us.
+ */
+void
+signal_end_group(int sig, int status)
+{
+    if (sig != 0) {
+        /* Sent to us with sig unblocked: taken on the way back from the syscall. */
+        kernel_sigset_t set;
+        kernel_sigemptyset(&set);
+        kernel_sigaddset(&set, sig);
+        sigprocmask_syscall(SIG_UNBLOCK, &set, NULL, sizeof(set));
+        dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(), sig);
+        status = 128 + sig;
+    }
+    exit_process_syscall(status);
+}
+
 /* The arg to SYS_kill, i.e., the signal number, should be in dcontext->sys_param0 */
 /* This routine unblocks signals and gives the signal its default action once the
  * other threads are gone.
@@ -7192,16 +7212,19 @@ terminate_via_kill(dcontext_t *dcontext)
     os_end_process_first(dcontext, (int)dcontext->sys_param0, 0);
     bool exit_process = is_last_thread_group();
     if (!exit_process) {
-        /* XXX: a group ending while a vfork child shares our memory still gives the
-         * default action first, as before: deferring it there hangs the exit of the
-         * other threads, which the early default action had cut short (plan.md).
+        /* A vfork child shares our memory: the group's other threads must be gone,
+         * holding none of our locks, before the kernel ends it.  Until then our handler
+         * stays, for the faults DR takes on purpose.
          */
-        set_exit_signal_action((int)dcontext->sys_param0);
         exit_other_threads_in_group(false /*no valid mcontext*/);
+        set_exit_signal_action((int)dcontext->sys_param0);
+        /* Our group ends with a vfork child alive (signal_end_group()). */
+        if (os_group_ending())
+            signal_end_group((int)dcontext->sys_param0, 0);
     } else {
         exit_kill_signal = (int)dcontext->sys_param0;
         /* A process exit already done will not reach signal_fast_exit() again. */
-        if (dynamo_exited || os_exit_vfork_window())
+        if (dynamo_exited)
             set_exit_signal_action(exit_kill_signal);
     }
     block_cleanup_and_terminate(
@@ -7344,13 +7367,8 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
         /* A signal that ends the process gets its default action only once every
          * other thread is gone (see signal_fast_exit()).
          */
-        if ((default_action[sig] != DEFAULT_TERMINATE &&
-             default_action[sig] != DEFAULT_TERMINATE_CORE) ||
-            /* See terminate_via_kill() for a vfork child sharing our memory.  No
-             * is_last_thread_group() here: we can be couldbelinking, and it takes
-             * thread_initexit_lock.
-             */
-            os_exit_vfork_window()) {
+        if (default_action[sig] != DEFAULT_TERMINATE &&
+            default_action[sig] != DEFAULT_TERMINATE_CORE) {
             DEBUG_DECLARE(bool ok =)
             set_default_signal_action(sig);
             ASSERT(ok);
@@ -7464,11 +7482,6 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                      */
                     LOG(THREAD, LOG_ASYNCH, 1, "Raising signal by re-executing\n");
                     dynamo_process_exit();
-                    if (os_exit_vfork_window()) {
-                        /* As before: the default action, and the instruction again. */
-                        set_default_signal_action(sig);
-                        return false;
-                    }
                     /* Re-raise it with its siginfo rather than count on the instruction
                      * faulting again: what it faulted on can be mapped by now.  Blocked
                      * here, it stays pending until our sigreturn unblocks it, and is
