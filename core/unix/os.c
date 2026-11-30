@@ -7124,6 +7124,7 @@ handle_execve(dcontext_t *dcontext)
      * we'll just live w/o dynamic option re-read.
      */
     d_r_config_exit();
+    signal_execve_pre(dcontext);
     return 0;
 }
 
@@ -10217,6 +10218,7 @@ post_system_call(dcontext_t *dcontext)
         mark_thread_execve(dcontext->thread_record, false);
         ASSERT(result < 0);
         LOG(THREAD, LOG_SYSCALLS, 2, "syscall: execve failed\n");
+        signal_execve_failed(dcontext);
         handle_execve_post(dcontext);
         /* Don't 'break' as we have an ASSERT(success) just below
          * the switch(). */

@@ -1988,6 +1988,47 @@ intercept_signal_no_longer_ignore(dcontext_t *dcontext, thread_sig_info_t *info,
     ASSERT(rc == 0);
 }
 
+/* True if the app ignores sig but the kernel runs our handler for it, which an execve
+ * resets to SIG_DFL where natively SIG_IGN stays.  Not for the signals DR needs while
+ * the execve runs: its own and the synchronous faults.
+ */
+static bool
+app_ignores_across_execve(thread_sig_info_t *info, int sig)
+{
+    return info->sighand->we_intercept[sig] && info->sighand->action[sig] != NULL &&
+        info->sighand->action[sig]->handler == (handler_t)SIG_IGN &&
+        sig != SUSPEND_SIGNAL && sig != NUDGESIG_SIGNUM && sig != SIGSEGV &&
+        sig != SIGBUS && sig != SIGILL && sig != SIGFPE && sig != SIGTRAP;
+}
+
+/* Before an execve: the app's SIG_IGN in place of our handler, so that the new image
+ * ignores what the app ignores, as natively (a program run under nohup, a vfork child
+ * that ignores SIGTERM).  The signal is ignored either way meanwhile.
+ */
+void
+signal_execve_pre(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigaction_t act;
+    memset(&act, 0, sizeof(act));
+    act.handler = (handler_t)SIG_IGN;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (app_ignores_across_execve(info, sig))
+            sigaction_syscall(sig, &act, NULL);
+    }
+}
+
+/* The execve failed: our handler again where signal_execve_pre() set SIG_IGN. */
+void
+signal_execve_failed(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (app_ignores_across_execve(info, sig))
+            intercept_signal_no_longer_ignore(dcontext, info, sig);
+    }
+}
+
 /* i#1921: For proper single-threaded native execution with re-takeover we need
  * to propagate signals.  For now we only support going completely native in
  * this thread but without a full detach, so we abandon our signal handlers w/o
