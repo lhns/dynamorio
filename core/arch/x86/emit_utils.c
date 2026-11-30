@@ -452,6 +452,39 @@ bb_exit_shift(dcontext_t *dcontext, fragment_t *f, instrlist_t *ilist,
         }
         offset += len;
     }
+    /* Lab only: the old walk per shift must give the same answer. */
+    {
+        int old = -1;
+        for (uint r = 0; r < sizeof(rules) / sizeof(rules[0]) && old < 0; r++) {
+            for (int s = 0; s < max_shift; s++) {
+                if (bb_exits_aligned_walk(dcontext, f, ilist, starting_pc + s,
+                                          rules[r].unit, rules[r].all)) {
+                    old = s;
+                    break;
+                }
+            }
+        }
+        int neu = -1;
+        for (uint r = 0; r < sizeof(rules) / sizeof(rules[0]) && neu < 0; r++) {
+            for (int s = 0; s < max_shift; s++) {
+                if (walk ? bb_exits_aligned_walk(dcontext, f, ilist, starting_pc + s,
+                                                 rules[r].unit, rules[r].all)
+                         : bb_exits_aligned_at(starting_pc + s, patch, n, rules[r].unit,
+                                               rules[r].all)) {
+                    neu = s;
+                    break;
+                }
+            }
+        }
+        static volatile int checked;
+        checked++;
+        if (old != neu) {
+            print_file(STDERR, "SHIFT-MISMATCH tag " PFX " old %d new %d n %u
+", f->tag,
+                       old, neu, n);
+            os_terminate(dcontext, TERMINATE_PROCESS);
+        }
+    }
     for (uint r = 0; r < sizeof(rules) / sizeof(rules[0]); r++) {
         for (int s = 0; s < max_shift; s++) {
             if (walk ? bb_exits_aligned_walk(dcontext, f, ilist, starting_pc + s,
