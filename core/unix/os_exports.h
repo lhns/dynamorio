@@ -609,6 +609,8 @@ signal_unstarted_child_gone(dcontext_t *dcontext, volatile int *claim);
 #endif
 void
 os_new_thread_counted(void *clone_record);
+void
+os_wait_for_exit_in_init(void);
 bool
 os_new_thread_init_locked(void *clone_record);
 void
