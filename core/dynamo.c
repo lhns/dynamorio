@@ -1506,8 +1506,18 @@ dynamo_process_exit(void)
          * can have racy crashes at exit time (xref PR 470957).
          */
         synch_with_threads_at_exit(exit_synch_state(), true /*pre-exit*/);
-    } else
+    } else {
+        /* Under thread_initexit_lock, as synch_with_threads_at_exit() sets it: a new
+         * thread past dynamo_thread_init()'s check, whose TLS safe read can fault, ends
+         * its locked init first, and any later one waits there.  Set unlocked, it could
+         * flip during that init, and main_signal_handler_C() then ended the thread on
+         * the fault with the lock held: every other thread, the exit's included, waited
+         * for it forever.
+         */
+        d_r_mutex_lock(&thread_initexit_lock);
         dynamo_exited = true;
+        d_r_mutex_unlock(&thread_initexit_lock);
+    }
 
     if (each_thread) {
         thread_record_t **threads;
@@ -2343,8 +2353,15 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
                          "Thread %d reached initialization point while dynamo exiting, "
                          "waiting for app to exit\n",
                          d_r_get_thread_id()););
+        /* It waits without the lock: hundreds of such threads taking it in turn kept
+         * the exit's synch and every exiting thread from it.
+         */
         thread_init_unlock(dstack_in, os_data);
+#ifdef UNIX
+        os_wait_for_exit_in_init();
+#else
         os_thread_yield();
+#endif
         /* just in case we want to support exited and then restarted at some
          * point */
         d_r_mutex_lock(&thread_initexit_lock);

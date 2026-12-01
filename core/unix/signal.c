@@ -5981,7 +5981,11 @@ main_signal_handler_C(byte *xsp)
         ASSERT_NOT_REACHED();
     }
 
-    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV) {
+    /* Not a fault DR expects and recovers from: ending a thread there can leave a
+     * lock held that the exit needs (a new thread's init reads its TLS that way).
+     */
+    if (dynamo_exited && d_r_get_num_threads() > 1 && sig == SIGSEGV &&
+        !is_safe_read_ucxt(ucxt)) {
         /* PR 470957: this is almost certainly a race so just squelch it.
          * We live w/ the risk that it was holding a lock our release-build
          * exit code needs.
@@ -7134,6 +7138,28 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
         memset(&detached_sigact[sig], 0, sizeof(detached_sigact[sig]));
         d_r_write_unlock(&detached_sigact_lock);
     }
+}
+
+/* A new thread that reached dynamo_thread_init() once the process exit was committed
+ * waits here, holding no DR lock, until the exit ends it.  Every signal is blocked
+ * meanwhile, so none is routed to it, the one the exit ends with included: it has no
+ * dcontext to handle one, and must not be the thread a core is dumped from.  A vfork
+ * child is a process of its own, which the exit does not end: it keeps its mask.
+ * It sleeps long: up to a thousand such threads waking often slowed the exit.
+ * Returns only if dynamo_exited is cleared again (re-attach).
+ */
+void
+os_wait_for_exit_in_init(void)
+{
+    kernel_sigset_t all, old;
+    bool ours = get_process_id() == pid_cached;
+    kernel_sigfillset(&all);
+    if (ours)
+        sigprocmask_syscall(SIG_SETMASK, &all, &old, sizeof(all));
+    while (dynamo_exited)
+        os_thread_sleep(100);
+    if (ours)
+        sigprocmask_syscall(SIG_SETMASK, &old, NULL, sizeof(old));
 }
 
 /* The signal a process exit ends with, given its default action by signal_fast_exit(). */
