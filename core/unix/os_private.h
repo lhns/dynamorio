@@ -138,6 +138,12 @@ extern int suspend_signum;
 struct _os_local_state_t;
 
 /* thread-local data that's os-private, for modularity */
+/* The kernel's struct timespec. */
+typedef struct {
+    long tv_sec;
+    long tv_nsec;
+} os_timespec_t;
+
 typedef struct _os_thread_data_t {
     /* store stack info at thread startup, since stack can get fragmented in
      * /proc/self/maps w/ later mprotects and it can be hard to piece together later
@@ -211,6 +217,19 @@ typedef struct _os_thread_data_t {
     /* The child's dstack, and its vfork_watch slot plus 1 (0: none) while it runs. */
     byte *vfork_child_dstack;
     int vfork_child_watch;
+
+    /* A blocking syscall our signal handler ended with EINTR, to restart if the app
+     * gets no signal for it (os_restart_interrupted_syscall()).
+     */
+    bool syscall_eintr_by_us;
+    /* Set from that restart until the restarted syscall's post: the start of the
+     * first try, and the app's timeout argument replaced by what is left of it.
+     */
+    bool syscall_restarting;
+    os_timespec_t syscall_start;
+    int restart_param; /* The replaced argument's index plus 1 (0: none). */
+    reg_t restart_param_value;
+    os_timespec_t restart_timeout;
 
     /* i#107: If -mangle_app_seg is on, these hold the bases for both SEG_TLS
      * and LIB_SEG_TLS.  If -mangle_app_seg is off, the base for LIB_SEG_TLS
@@ -451,6 +470,8 @@ void
 signal_execve_pre(dcontext_t *dcontext);
 void
 signal_execve_failed(dcontext_t *dcontext);
+bool
+signal_app_delivery_pending(dcontext_t *dcontext);
 
 dcontext_t *
 init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc);
