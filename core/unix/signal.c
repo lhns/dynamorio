@@ -552,6 +552,21 @@ set_ignore_signal_action(int sig)
     return (rc == 0);
 }
 
+/* True if the app ignores sig and the kernel can ignore it for us: natively an ignored
+ * signal is dropped when sent, so it never interrupts a syscall, and it stays ignored
+ * across execve, which resets a handler such as ours to SIG_DFL.  Not for the signals
+ * DR needs itself: its own, the synchronous faults, and the alarms it multiplexes.
+ */
+static bool
+app_ignore_in_kernel(thread_sig_info_t *info, int sig)
+{
+    return info->sighand->we_intercept[sig] && info->sighand->action[sig] != NULL &&
+        info->sighand->action[sig]->handler == (handler_t)SIG_IGN &&
+        sig != SUSPEND_SIGNAL && sig != NUDGESIG_SIGNUM && sig != SIGSEGV &&
+        sig != SIGBUS && sig != SIGILL && sig != SIGFPE && sig != SIGTRAP &&
+        !sig_is_alarm_signal(sig);
+}
+
 /* We assume that signal handlers will be shared most of the time
  * (pthreads shares them)
  * Rather than start out with the handler table in local memory and then
@@ -1928,8 +1943,11 @@ set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int si
         }
     }
 
-    /* Arm the signal. */
-    rc = sigaction_syscall(sig, act, NULL);
+    /* Arm the signal, unless the kernel can ignore it for the app. */
+    if (app_ignore_in_kernel(info, sig))
+        rc = set_ignore_signal_action(sig) ? 0 : -1;
+    else
+        rc = sigaction_syscall(sig, act, NULL);
     DODEBUG({
         /* i#4627: QEMU before 5.0 has a signal mapping bug where 33 and 64
          * fail.  Better to continue and hope 33 doesn't mess up pthreads.
@@ -2265,6 +2283,19 @@ handle_sigaction(dcontext_t *dcontext, int sig, const kernel_sigaction_t *act,
     if (info->sighand->is_shared)
         d_r_mutex_unlock(&info->sighand->lock);
     if (info->sighand->we_intercept[sig]) {
+        if (act != NULL) {
+            /* The kernel ignores what the app ignores (app_ignore_in_kernel()), and
+             * runs our handler for everything else.
+             */
+            if (app_ignore_in_kernel(info, sig))
+                set_ignore_signal_action(sig);
+            else if (info->sighand->action[sig] == NULL ||
+                     info->sighand->action[sig]->handler != (handler_t)SIG_IGN) {
+                kernel_sigaction_t ours;
+                set_our_handler_sigact(&ours, sig);
+                sigaction_syscall(sig, &ours, NULL);
+            }
+        }
         /* cancel the syscall */
         *result = handle_post_sigaction(dcontext, true, sig, act, oact, sigsetsize);
         return false;
