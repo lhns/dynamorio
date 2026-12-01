@@ -7160,10 +7160,14 @@ signal_fast_exit(void)
         set_exit_signal_action(exit_kill_signal);
 }
 
-/* Ends our group, which a vfork child outlives, once its other threads are gone
- * (exit_other_threads_in_group()): with sig, as its default action, or else status.
- * Without our own cleanup, as the kernel ends us anyway: our record keeps the child from
- * taking itself for the last group, whose exit would tear DR down under us.
+/* Ends our group, which shares our memory with another (a vfork child or its parent),
+ * once its other threads are gone (exit_other_threads_in_group()): with sig, as its
+ * default action, or else status.  Without our own cleanup, as the kernel ends us
+ * anyway.  For the parent's group, our record keeps the child from taking itself for the
+ * last group, whose exit would tear DR down under us.  For a vfork child dying of a
+ * signal, its parent cleans up its record (cleanup_after_vfork_child_death()); with the
+ * default action in place, another such signal during our cleanup would kill us holding
+ * DR's locks.
  */
 void
 signal_end_group(int sig, int status)
@@ -7218,9 +7222,10 @@ terminate_via_kill(dcontext_t *dcontext)
          */
         exit_other_threads_in_group(false /*no valid mcontext*/);
         set_exit_signal_action((int)dcontext->sys_param0);
-        /* Our group ends with a vfork child alive (signal_end_group()). */
-        if (os_group_ending())
-            signal_end_group((int)dcontext->sys_param0, 0);
+        /* Our group ends with a vfork child alive, or we are that child, killed so
+         * while the other group runs on: either way at once (signal_end_group()).
+         */
+        signal_end_group((int)dcontext->sys_param0, 0);
     } else {
         exit_kill_signal = (int)dcontext->sys_param0;
         /* A process exit already done will not reach signal_fast_exit() again. */
