@@ -615,6 +615,8 @@ void
 os_new_thread_counted(void *clone_record);
 void
 os_wait_for_exit_in_init(void);
+void
+os_wait_for_group_end(void);
 bool
 os_new_thread_init_locked(void *clone_record);
 void

@@ -7266,6 +7266,22 @@ os_wait_for_exit_in_init(void)
         sigprocmask_syscall(SIG_SETMASK, &old, NULL, sizeof(old));
 }
 
+/* A new thread of a group whose end is claimed (os_group_ending()) waits here, holding
+ * no DR lock, to be killed with the group.  Every signal is blocked, as in
+ * os_wait_for_exit_in_init(): the kernel must not route the group's fatal signal, or any
+ * other, to a thread with no dcontext, which would dump the core or take the default
+ * action in our stead.  Never a vfork child: os_group_ending() is false there.
+ */
+void
+os_wait_for_group_end(void)
+{
+    kernel_sigset_t all;
+    kernel_sigfillset(&all);
+    sigprocmask_syscall(SIG_SETMASK, &all, NULL, sizeof(all));
+    while (true)
+        os_thread_sleep(1000);
+}
+
 /* The signal a process exit ends with, given its default action by signal_fast_exit(). */
 static volatile int exit_kill_signal;
 /* Set if os_terminate_via_signal() gave the signal the app's handler instead. */

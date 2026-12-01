@@ -2313,11 +2313,11 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
 #ifdef LINUX
     /* Our group is ending (os_end_process_first()): this thread waits to be killed with
      * it, holding none of our locks and not counted, as it would natively never run.
+     * Checked again under the lock below, for a claim made meanwhile.
      */
     if (dstack_in != NULL && os_group_ending()) {
         os_new_thread_counted(os_data);
-        while (true)
-            os_thread_sleep(1000);
+        os_wait_for_group_end();
     }
 #endif
     /* synch point so thread creation can be prevented for critical periods */
@@ -2340,11 +2340,21 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
     /* This happens at process exit when a clone races with it.  The exit synch waits for
      * uninit_thread_count, so we must drop out of it or neither thread can proceed.
      */
-    while (dynamo_exited) {
+    while (dynamo_exited IF_LINUX(|| (dstack_in != NULL && os_group_ending()))) {
 #ifdef UNIX
         if (dstack_in != NULL && !dropped_uninit_count) {
             dropped_uninit_count = true;
             os_new_thread_counted(os_data);
+        }
+#endif
+#ifdef LINUX
+        /* Claimed once we passed the check above: the claimant ends the other threads
+         * with thread_initexit_lock held, so one past this point has its record
+         * found, and one here must not init after the default action is in place.
+         */
+        if (dstack_in != NULL && os_group_ending()) {
+            thread_init_unlock(dstack_in, os_data);
+            os_wait_for_group_end();
         }
 #endif
         /* logging should be safe, though might not actually result in log
