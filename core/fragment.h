@@ -523,6 +523,7 @@ typedef struct _per_thread_t {
     bool could_be_linking;        /* accessing link data structs? */
     bool wait_for_unlink;         /* should this thread wait at synch point? */
     bool about_to_exit;           /* no need to flush if thread about to exit */
+    bool flush_waiting;           /* flusher asked this thread up front, owes a wait */
     bool flush_queue_nonempty;    /* is this thread's deletion queue nonempty? */
     event_t waiting_for_unlink;   /* synch bet flusher and flushee */
     event_t finished_with_unlink; /* ditto */
