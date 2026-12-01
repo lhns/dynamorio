@@ -1461,7 +1461,32 @@ signal_clone_block(dcontext_t *dcontext, void *clone_record)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     clone_record_t *record = (clone_record_t *)clone_record;
-    block_all_noncrash_signals_except(&info->clone_saved_mask, 1, SUSPEND_SIGNAL);
+    if (TEST(CLONE_VFORK, record->clone_flags)) {
+        /* Not the signals the app leaves at a default action of ignoring them.  The
+         * kernel sends a child's SIGCHLD to the thread that cloned it: blocked in a
+         * vforking thread, it went to another thread, where our handler interrupted a
+         * syscall such as nanosleep (EINTR), which natively it never does.  The child
+         * gets none of these before its init but from its own children or its process
+         * group (SIGWINCH, SIGURG), as before.
+         */
+        kernel_sigset_t set;
+        kernel_sigfillset(&set);
+        kernel_sigdelset(&set, SUSPEND_SIGNAL);
+        kernel_sigdelset(&set, SIGSEGV);
+        kernel_sigdelset(&set, SIGBUS);
+        if (info->sighand->is_shared)
+            d_r_mutex_lock(&info->sighand->lock);
+        for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (default_action[sig] == DEFAULT_IGNORE && sig != NUDGESIG_SIGNUM &&
+                (info->sighand->action[sig] == NULL ||
+                 info->sighand->action[sig]->handler == (handler_t)SIG_DFL))
+                kernel_sigdelset(&set, sig);
+        }
+        if (info->sighand->is_shared)
+            d_r_mutex_unlock(&info->sighand->lock);
+        sigprocmask_syscall(SIG_BLOCK, &set, &info->clone_saved_mask, sizeof(set));
+    } else
+        block_all_noncrash_signals_except(&info->clone_saved_mask, 1, SUSPEND_SIGNAL);
     info->clone_mask_saved = true;
     record->start_mask = info->clone_saved_mask;
     record->start_blocked = true;
