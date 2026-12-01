@@ -52,7 +52,7 @@
 
 /* lab-fmahang-diag: flush and wait statistics, printed every 256 flushes. */
 uint64 lab_flushes, lab_flush_us, lab_lockwait_us, lab_nlw_calls, lab_nlw_us, lab_nlw_max_us,
-    lab_nlw_max_iters, lab_nlw_iters, lab_bbs, lab_bb_us, lab_bblock_us, lab_lw_calls, lab_lw_us;
+    lab_nlw_max_iters, lab_nlw_iters, lab_bbs, lab_bb_us, lab_bblock_us, lab_lw_calls, lab_lw_us, lab_synch_us, lab_cbl_waits, lab_cbl_us;
 static uint64 lab_flush_t0;
 #define LAB_ADD(v, x) __atomic_add_fetch(&(v), (x), __ATOMIC_RELAXED)
 static void
@@ -6433,7 +6433,10 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
                 tgt_dcontext->owning_thread);
             tgt_pt->wait_for_unlink = true;
             d_r_mutex_unlock(&tgt_pt->linking_lock);
+            uint64 lab_c0 = query_time_micros();
             wait_for_event(tgt_pt->waiting_for_unlink, 0);
+            LAB_ADD(lab_cbl_waits, 1);
+            LAB_ADD(lab_cbl_us, query_time_micros() - lab_c0);
             d_r_mutex_lock(&tgt_pt->linking_lock);
             tgt_pt->wait_for_unlink = false;
             LOG(THREAD, LOG_FRAGMENT, 2, "\tdone waiting for thread " TIDFMT "\n",
@@ -6491,6 +6494,7 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
             tgt_pt->wait_for_unlink = true; /* stop at cache exit */
         d_r_mutex_unlock(&tgt_pt->linking_lock);
     }
+    LAB_ADD(lab_synch_us, query_time_micros() - lab_flush_t0);
 }
 
 /* This routine begins a flush of the group of fragments in the memory
@@ -6830,12 +6834,14 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
             print_file(STDERR,
                        "@@DRSTAT flushes=%lu flush_avg_us=%lu lockwait_avg_us=%lu "
                        "nlwait=%lu avg_us=%lu max_us=%lu iters=%lu max_iters=%lu "
-                       "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu\n",
+                       "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu "
+                       "synch_avg_us=%lu cbl_waits=%lu cbl_avg_us=%lu\n",
                        n, lab_flush_us / n, lab_lockwait_us / n, lab_nlw_calls,
                        lab_nlw_calls ? lab_nlw_us / lab_nlw_calls : 0, lab_nlw_max_us,
                        lab_nlw_iters, lab_nlw_max_iters, lab_lw_calls,
                        lab_lw_calls ? lab_lw_us / lab_lw_calls : 0, lab_bbs,
-                       lab_bbs ? lab_bb_us / lab_bbs : 0, lab_bbs ? lab_bblock_us / lab_bbs : 0);
+                       lab_bbs ? lab_bb_us / lab_bbs : 0, lab_bbs ? lab_bblock_us / lab_bbs : 0,
+                       lab_synch_us / n, lab_cbl_waits, lab_cbl_waits ? lab_cbl_us / lab_cbl_waits : 0);
         }
     }
     global_heap_free(flush_threads,
