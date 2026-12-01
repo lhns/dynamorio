@@ -6830,7 +6830,7 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
     {
         uint64 n = LAB_ADD(lab_flushes, 1);
         LAB_ADD(lab_flush_us, query_time_micros() - lab_flush_t0);
-        if (n % 256 == 0) {
+        if (n % 32 == 0) {
             print_file(STDERR,
                        "@@DRSTAT flushes=%lu flush_avg_us=%lu lockwait_avg_us=%lu "
                        "nlwait=%lu avg_us=%lu max_us=%lu iters=%lu max_iters=%lu "
