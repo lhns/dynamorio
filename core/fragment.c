@@ -2025,6 +2025,7 @@ fragment_thread_init(dcontext_t *dcontext)
     pt->defer_flush_check = false;
     pt->wait_for_unlink = false;
     pt->about_to_exit = false;
+    pt->flush_waiting = false;
     pt->flush_queue_nonempty = false;
     pt->waiting_for_unlink = create_event();
     pt->finished_with_unlink = create_event();
@@ -6349,6 +6350,24 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
     if (!special_ibl_xfer_is_thread_private())
         unlink_special_ibl_xfer(GLOBAL_DCONTEXT);
 
+    /* Ask every thread that could be linking to stop at its next synch point before
+     * waiting for any of them, so the waits overlap: one at a time, each wait (often
+     * a thread queued for bb_building_lock) added up, and a flush under heavy code
+     * churn took long enough to starve every other thread entering DR.  A thread
+     * asked here answers as it would below: from enter_nolinking(), which then waits
+     * for the end of the flush, or from enter_threadexit().
+     */
+    for (i = 0; i < flush_num_threads; i++) {
+        tgt_dcontext = flush_threads[i]->dcontext;
+        tgt_pt = (per_thread_t *)tgt_dcontext->fragment_field;
+        d_r_mutex_lock(&tgt_pt->linking_lock);
+        if (tgt_dcontext != dcontext && tgt_pt->could_be_linking) {
+            tgt_pt->wait_for_unlink = true;
+            tgt_pt->flush_waiting = true;
+        }
+        d_r_mutex_unlock(&tgt_pt->linking_lock);
+    }
+
     for (i = 0; i < flush_num_threads; i++) {
         tgt_dcontext = flush_threads[i]->dcontext;
         tgt_pt = (per_thread_t *)tgt_dcontext->fragment_field;
@@ -6365,7 +6384,13 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
          * if ever called from a could_be_linking location (currently only
          * happens w/ app syscalls)
          */
-        if (tgt_dcontext != dcontext && tgt_pt->could_be_linking) {
+        /* A thread asked above that has since exited (enter_threadexit) is no longer
+         * linking but has signaled: its wait is still owed, or a later flush would
+         * take the stale signal as an answer.
+         */
+        if (tgt_dcontext != dcontext &&
+            (tgt_pt->could_be_linking || tgt_pt->flush_waiting)) {
+            tgt_pt->flush_waiting = false;
             /* remember we have a global lock, thread_initexit_lock, so two threads
              * cannot be here at the same time!
              */
