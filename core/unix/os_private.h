@@ -340,8 +340,8 @@ void
 os_end_process_first(dcontext_t *dcontext, int sig, int status);
 void
 os_end_process_if_claimed(void);
-bool
-os_exit_vfork_window(void);
+void
+signal_end_group(int sig, int status);
 void
 signal_thread_init(dcontext_t *dcontext, void *os_data);
 void

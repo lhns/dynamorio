@@ -2300,6 +2300,16 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
 #ifdef UNIX
     bool dropped_uninit_count = false;
 #endif
+#ifdef LINUX
+    /* Our group is ending (os_end_process_first()): this thread waits to be killed with
+     * it, holding none of our locks and not counted, as it would natively never run.
+     */
+    if (dstack_in != NULL && os_group_ending()) {
+        os_new_thread_counted(os_data);
+        while (true)
+            os_thread_sleep(1000);
+    }
+#endif
     /* synch point so thread creation can be prevented for critical periods */
 #ifdef UNIX
     if (dstack_in != NULL && os_new_thread_init_locked(os_data))
