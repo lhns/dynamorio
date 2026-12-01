@@ -49,6 +49,20 @@
 #include "stddef_wrapper.h" /* for offsetof */
 #include "limits_wrapper.h" /* UINT_MAX */
 #include "perscache.h"
+
+/* lab-fmahang-diag: flush and wait statistics, printed every 256 flushes. */
+uint64 lab_flushes, lab_flush_us, lab_lockwait_us, lab_nlw_calls, lab_nlw_us, lab_nlw_max_us,
+    lab_nlw_max_iters, lab_nlw_iters, lab_bbs, lab_bb_us, lab_bblock_us, lab_lw_calls, lab_lw_us;
+static uint64 lab_flush_t0;
+#define LAB_ADD(v, x) __atomic_add_fetch(&(v), (x), __ATOMIC_RELAXED)
+static void
+lab_max(uint64 *m, uint64 v)
+{
+    uint64 o = __atomic_load_n(m, __ATOMIC_RELAXED);
+    while (v > o &&
+           !__atomic_compare_exchange_n(m, &o, v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
 #include "synch.h"
 #ifdef UNIX
 #    include "nudge.h"
@@ -5560,7 +5574,10 @@ wait_for_flusher_nolinking(dcontext_t *dcontext)
      */
     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
     ASSERT(!pt->could_be_linking);
+    uint64 lab_t0 = 0, lab_it = 0;
     while (pt->wait_for_unlink) {
+        if (lab_it++ == 0)
+            lab_t0 = query_time_micros();
         LOG(THREAD, LOG_DISPATCH | LOG_THREADS, 2,
             "Thread " TIDFMT " waiting for flush (flusher is %d @flushtime %d)\n",
             /* safe to deref flusher since flusher is waiting for our signal */
@@ -5572,6 +5589,14 @@ wait_for_flusher_nolinking(dcontext_t *dcontext)
             "Thread " TIDFMT " resuming after flush\n", dcontext->owning_thread);
         d_r_mutex_lock(&pt->linking_lock);
     }
+    if (lab_it > 0) {
+        uint64 us = query_time_micros() - lab_t0;
+        LAB_ADD(lab_nlw_calls, 1);
+        LAB_ADD(lab_nlw_us, us);
+        LAB_ADD(lab_nlw_iters, lab_it);
+        lab_max(&lab_nlw_max_us, us);
+        lab_max(&lab_nlw_max_iters, lab_it);
+    }
 }
 
 static void
@@ -5582,7 +5607,10 @@ wait_for_flusher_linking(dcontext_t *dcontext)
      */
     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
     ASSERT(pt->could_be_linking);
+    uint64 lab_t0 = 0, lab_it = 0;
     while (pt->wait_for_unlink) {
+        if (lab_it++ == 0)
+            lab_t0 = query_time_micros();
         LOG(THREAD, LOG_DISPATCH | LOG_THREADS, 2,
             "Thread " TIDFMT " waiting for flush (flusher is %d @flushtime %d)\n",
             /* safe to deref flusher since flusher is waiting for our signal */
@@ -5594,6 +5622,10 @@ wait_for_flusher_linking(dcontext_t *dcontext)
         LOG(THREAD, LOG_DISPATCH | LOG_THREADS, 2,
             "Thread " TIDFMT " resuming after flush\n", dcontext->owning_thread);
         d_r_mutex_lock(&pt->linking_lock);
+    }
+    if (lab_it > 0) {
+        LAB_ADD(lab_lw_calls, 1);
+        LAB_ADD(lab_lw_us, query_time_micros() - lab_t0);
     }
 }
 
@@ -6306,9 +6338,12 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
      * XXX: need to special-case every instance where thread_initexit_lock
      * is grabbed, to avoid deadlocks!  we already do for a thread exiting.
      */
+    uint64 lab_l0 = query_time_micros();
     if (!own_initexit_lock)
         d_r_mutex_lock(&thread_initexit_lock);
     ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
+    lab_flush_t0 = query_time_micros();
+    LAB_ADD(lab_lockwait_us, lab_flush_t0 - lab_l0);
     flusher = dcontext;
     get_list_of_threads(&flush_threads, &flush_num_threads);
 
@@ -6788,6 +6823,22 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
 
     /* thread init/exit can proceed now */
     flusher = NULL;
+    {
+        uint64 n = LAB_ADD(lab_flushes, 1);
+        LAB_ADD(lab_flush_us, query_time_micros() - lab_flush_t0);
+        if (n % 256 == 0) {
+            print_file(STDERR,
+                       "@@DRSTAT flushes=%lu flush_avg_us=%lu lockwait_avg_us=%lu "
+                       "nlwait=%lu avg_us=%lu max_us=%lu iters=%lu max_iters=%lu "
+                       "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu
+",
+                       n, lab_flush_us / n, lab_lockwait_us / n, lab_nlw_calls,
+                       lab_nlw_calls ? lab_nlw_us / lab_nlw_calls : 0, lab_nlw_max_us,
+                       lab_nlw_iters, lab_nlw_max_iters, lab_lw_calls,
+                       lab_lw_calls ? lab_lw_us / lab_lw_calls : 0, lab_bbs,
+                       lab_bbs ? lab_bb_us / lab_bbs : 0, lab_bbs ? lab_bblock_us / lab_bbs : 0);
+        }
+    }
     global_heap_free(flush_threads,
                      flush_num_threads *
                          sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));

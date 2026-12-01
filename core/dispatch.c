@@ -203,7 +203,9 @@ d_r_dispatch(dcontext_t *dcontext)
             if (targetf != NULL)
                 break;
             /* must call outside of USE_BB_BUILDING_LOCK guard for bb_lock_would_have: */
+            uint64 lab_b0 = query_time_micros(), lab_b1;
             SHARED_BB_LOCK();
+            lab_b1 = query_time_micros();
             if (USE_BB_BUILDING_LOCK() || targetf == NULL) {
                 /* must re-lookup while holding lock and keep the lock until we've
                  * built the bb and added it to the lookup table
@@ -218,6 +220,13 @@ d_r_dispatch(dcontext_t *dcontext)
                                                      true /*link*/, true /*visible*/,
                                                      false /*!for_trace*/, NULL);
                 SELF_PROTECT_LOCAL(dcontext, READONLY);
+                {
+                    extern uint64 lab_bbs, lab_bb_us, lab_bblock_us;
+                    __atomic_add_fetch(&lab_bbs, 1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&lab_bb_us, query_time_micros() - lab_b1,
+                                       __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&lab_bblock_us, lab_b1 - lab_b0, __ATOMIC_RELAXED);
+                }
             }
             if (targetf != NULL && TESTANY(FRAG_COARSE_GRAIN, targetf->flags)) {
                 /* targetf is a static temp fragment protected by bb_building_lock,
