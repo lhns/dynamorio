@@ -593,6 +593,8 @@ os_group_ending(void);
 void
 vfork_child_lock_note(int delta);
 void
+vfork_child_lock_diag(void *lock);
+void
 vfork_child_exiting(void);
 void
 vfork_child_kill_gate(thread_id_t target);

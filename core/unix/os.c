@@ -3109,6 +3109,9 @@ typedef struct {
     volatile int stop;
     /* The child waits for its death, holding no lock (vfork_child_stopped()). */
     volatile int parked;
+    /* DIAG (lab only): the locks it holds, last taken last. */
+    void *locks[8];
+    volatile int nlocks;
 } vfork_watch_t;
 DECLARE_NEVERPROT_VAR(volatile int vfork_children_watched, 0);
 DECLARE_NEVERPROT_VAR(static vfork_watch_t vfork_watch[VFORK_WATCH_SLOTS], { { 0 } });
@@ -3131,6 +3134,15 @@ vfork_watch_slot_of_sp(void)
             return i;
     }
     return -1;
+}
+
+/* DIAG (lab only) */
+void
+vfork_child_lock_diag(void *lock)
+{
+    int i = vfork_watch_slot_of_sp();
+    if (i >= 0 && vfork_watch[i].nlocks < 8)
+        vfork_watch[i].locks[vfork_watch[i].nlocks++] = lock;
 }
 
 /* A child about to be SIGKILLed, holding no lock: waits for its death.  No syscall. */
@@ -3157,6 +3169,8 @@ vfork_child_lock_note(int delta)
         return;
     if (delta < 0) {
         vfork_watch[i].held += delta;
+        if (vfork_watch[i].nlocks > 0)
+            vfork_watch[i].nlocks--;
         return;
     }
     while (true) {
@@ -3249,6 +3263,7 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_watch[i].tid = 0;
             vfork_watch[i].stop = 0;
             vfork_watch[i].parked = 0;
+            vfork_watch[i].nlocks = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -7324,6 +7339,14 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        vfork_watch[ostd->vfork_child_watch - 1].held,
                        vfork_watch[ostd->vfork_child_watch - 1].exiting,
                        vfork_watch[ostd->vfork_child_watch - 1].tid);
+            vfork_watch_t *w = &vfork_watch[ostd->vfork_child_watch - 1];
+            for (int k = 0; k < w->nlocks && k < 8; k++) {
+                app_pc b = get_dynamorio_dll_start();
+                print_file(STDERR, "@@L init=%d lock=%x\n", init,
+                           is_in_dynamo_dll((app_pc)w->locks[k])
+                               ? (uint)((app_pc)w->locks[k] - b + 0x71000000)
+                               : 0);
+            }
         }
         int held = vfork_watch_end(ostd->vfork_child_watch - 1);
         ostd->vfork_child_watch = 0;

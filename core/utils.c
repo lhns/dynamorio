@@ -782,6 +782,8 @@ spinmutex_trylock(spin_mutex_t *spin_lock)
     mutex_t *lock = &spin_lock->lock;
     int mutexval;
     VFORK_LOCK_NOTE(1);
+    if (vfork_children_watched != 0)
+        vfork_child_lock_diag(spin_lock);
     mutexval = atomic_swap(&lock->lock_requests, LOCK_SET_STATE);
     ASSERT(mutexval == LOCK_FREE_STATE || mutexval == LOCK_SET_STATE);
     DEADLOCK_AVOIDANCE_LOCK(lock, mutexval == LOCK_FREE_STATE, LOCK_OWNABLE);
@@ -867,6 +869,8 @@ d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
     bool ownable = mutex_ownable(lock);
 #endif
     VFORK_LOCK_NOTE(1);
+    if (vfork_children_watched != 0)
+        vfork_child_lock_diag(lock);
 
     /* we may want to first spin the lock for a while if we are on a multiprocessor
      * machine
@@ -930,6 +934,8 @@ d_r_mutex_trylock(mutex_t *lock)
 {
     bool acquired;
     VFORK_LOCK_NOTE(1);
+    if (vfork_children_watched != 0)
+        vfork_child_lock_diag(lock);
     acquired = mutex_trylock_uncounted(lock);
     if (!acquired)
         VFORK_LOCK_NOTE(-1);
@@ -1166,6 +1172,8 @@ void
 d_r_read_lock(read_write_lock_t *rw)
 {
     VFORK_LOCK_NOTE(1);
+    if (vfork_children_watched != 0)
+        vfork_child_lock_diag(rw);
     /* wait for writer here if lock is held
      * XXX: generalize DEADLOCK_AVOIDANCE to both detect
      * order violations and gather contention stats for
