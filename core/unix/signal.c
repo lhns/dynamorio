@@ -552,6 +552,54 @@ set_ignore_signal_action(int sig)
     return (rc == 0);
 }
 
+/* True if the app ignores sig and the kernel can ignore it for us: natively an ignored
+ * signal is dropped when sent, so it never interrupts a syscall, and it stays ignored
+ * across execve, which resets a handler such as ours to SIG_DFL.  Not for the signals
+ * DR needs itself: its own, the synchronous faults, and the alarms it multiplexes.
+ */
+static bool
+app_ignore_in_kernel(thread_sig_info_t *info, int sig)
+{
+    return info->sighand->we_intercept[sig] && info->sighand->action[sig] != NULL &&
+        info->sighand->action[sig]->handler == (handler_t)SIG_IGN &&
+        sig != SUSPEND_SIGNAL && sig != NUDGESIG_SIGNUM && sig != SIGSEGV &&
+        sig != SIGBUS && sig != SIGILL && sig != SIGFPE && sig != SIGTRAP &&
+        !sig_is_alarm_signal(sig);
+}
+
+/* A signal the kernel ignores for the app (app_ignore_in_kernel()) and that the app
+ * blocks is blocked in the kernel as well: natively a blocked signal is kept pending
+ * even if ignored, for a handler set before it is unblocked, a signalfd, sigpending or
+ * sigtimedwait, while an unblocked ignored one is dropped when sent.  It is unblocked
+ * there again once the app unblocks it, whatever its action is by then.  Call after a
+ * change to app_sigblocked or to an action.
+ */
+static void
+kernel_ignored_blocks_sync(thread_sig_info_t *info)
+{
+    kernel_sigset_t add, del;
+    bool adds = false, dels = false;
+    kernel_sigemptyset(&add);
+    kernel_sigemptyset(&del);
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        bool app_blocks = kernel_sigismember(&info->app_sigblocked, sig);
+        bool ours = kernel_sigismember(&info->kernel_blocked_for_app, sig);
+        if (app_blocks && !ours && app_ignore_in_kernel(info, sig)) {
+            kernel_sigaddset(&add, sig);
+            kernel_sigaddset(&info->kernel_blocked_for_app, sig);
+            adds = true;
+        } else if (!app_blocks && ours) {
+            kernel_sigaddset(&del, sig);
+            kernel_sigdelset(&info->kernel_blocked_for_app, sig);
+            dels = true;
+        }
+    }
+    if (adds)
+        sigprocmask_syscall(SIG_BLOCK, &add, NULL, sizeof(add));
+    if (dels)
+        sigprocmask_syscall(SIG_UNBLOCK, &del, NULL, sizeof(del));
+}
+
 /* We assume that signal handlers will be shared most of the time
  * (pthreads shares them)
  * Rather than start out with the handler table in local memory and then
@@ -1446,7 +1494,32 @@ signal_clone_block(dcontext_t *dcontext, void *clone_record)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     clone_record_t *record = (clone_record_t *)clone_record;
-    block_all_noncrash_signals_except(&info->clone_saved_mask, 1, SUSPEND_SIGNAL);
+    if (TESTANY(CLONE_VFORK, record->clone_flags)) {
+        /* Not the signals the app leaves at a default action of ignoring them.  The
+         * kernel sends a child's SIGCHLD to the thread that cloned it: blocked in a
+         * vforking thread, it went to another thread, where our handler interrupted a
+         * syscall such as nanosleep (EINTR), which natively it never does.  The child
+         * gets none of these before its init but from its own children or its process
+         * group (SIGWINCH, SIGURG), as before.
+         */
+        kernel_sigset_t set;
+        kernel_sigfillset(&set);
+        kernel_sigdelset(&set, SUSPEND_SIGNAL);
+        kernel_sigdelset(&set, SIGSEGV);
+        kernel_sigdelset(&set, SIGBUS);
+        if (info->sighand->is_shared)
+            d_r_mutex_lock(&info->sighand->lock);
+        for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (default_action[sig] == DEFAULT_IGNORE && sig != NUDGESIG_SIGNUM &&
+                (info->sighand->action[sig] == NULL ||
+                 info->sighand->action[sig]->handler == (handler_t)SIG_DFL))
+                kernel_sigdelset(&set, sig);
+        }
+        if (info->sighand->is_shared)
+            d_r_mutex_unlock(&info->sighand->lock);
+        sigprocmask_syscall(SIG_BLOCK, &set, &info->clone_saved_mask, sizeof(set));
+    } else
+        block_all_noncrash_signals_except(&info->clone_saved_mask, 1, SUSPEND_SIGNAL);
     info->clone_mask_saved = true;
     record->start_mask = info->clone_saved_mask;
     record->start_blocked = true;
@@ -1928,8 +2001,11 @@ set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int si
         }
     }
 
-    /* Arm the signal. */
-    rc = sigaction_syscall(sig, act, NULL);
+    /* Arm the signal, unless the kernel can ignore it for the app. */
+    if (app_ignore_in_kernel(info, sig))
+        rc = set_ignore_signal_action(sig) ? 0 : -1;
+    else
+        rc = sigaction_syscall(sig, act, NULL);
     DODEBUG({
         /* i#4627: QEMU before 5.0 has a signal mapping bug where 33 and 64
          * fail.  Better to continue and hope 33 doesn't mess up pthreads.
@@ -2265,6 +2341,23 @@ handle_sigaction(dcontext_t *dcontext, int sig, const kernel_sigaction_t *act,
     if (info->sighand->is_shared)
         d_r_mutex_unlock(&info->sighand->lock);
     if (info->sighand->we_intercept[sig]) {
+        if (act != NULL) {
+            /* The kernel ignores what the app ignores (app_ignore_in_kernel()), and
+             * runs our handler for everything else.  One the app blocks is blocked in
+             * the kernel first, so none sent meanwhile is dropped.
+             */
+            d_r_mutex_lock(&info->sigblocked_lock);
+            kernel_ignored_blocks_sync(info);
+            d_r_mutex_unlock(&info->sigblocked_lock);
+            if (app_ignore_in_kernel(info, sig))
+                set_ignore_signal_action(sig);
+            else if (info->sighand->action[sig] == NULL ||
+                     info->sighand->action[sig]->handler != (handler_t)SIG_IGN) {
+                kernel_sigaction_t ours;
+                set_our_handler_sigact(&ours, sig);
+                sigaction_syscall(sig, &ours, NULL);
+            }
+        }
         /* cancel the syscall */
         *result = handle_post_sigaction(dcontext, true, sig, act, oact, sigsetsize);
         return false;
@@ -2555,10 +2648,23 @@ set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
     d_r_mutex_unlock(&info->sigblocked_lock);
 }
 
+/* set_blocked() outside our signal handler, whose sigreturn would undo a change to the
+ * kernel's mask: with kernel_ignored_blocks_sync().
+ */
+static void
+set_blocked_and_sync(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    set_blocked(dcontext, set, absolute);
+    d_r_mutex_lock(&info->sigblocked_lock);
+    kernel_ignored_blocks_sync(info);
+    d_r_mutex_unlock(&info->sigblocked_lock);
+}
+
 void
 signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset)
 {
-    set_blocked(dcontext, sigset, true /*absolute*/);
+    set_blocked_and_sync(dcontext, sigset, true /*absolute*/);
 }
 
 void
@@ -2577,6 +2683,8 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
         d_r_mutex_lock(&info->sigblocked_lock);
         sigprocmask_syscall(SIG_SETMASK, &info->app_sigblocked, NULL,
                             sizeof(info->app_sigblocked));
+        /* The kernel has the app's whole mask now. */
+        kernel_sigemptyset(&info->kernel_blocked_for_app);
         d_r_mutex_unlock(&info->sigblocked_lock);
     } else {
         /* Normally we get here just once at takeover, but if we have threads
@@ -2593,6 +2701,8 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
         }
         d_r_mutex_lock(&info->sigblocked_lock);
         unblock_all_signals(&info->app_sigblocked);
+        kernel_sigemptyset(&info->kernel_blocked_for_app);
+        kernel_ignored_blocks_sync(info);
         d_r_mutex_unlock(&info->sigblocked_lock);
         for (int i = 1; i <= MAX_SIGNUM; i++) {
             if (!EMULATE_SIGMASK(info, i))
@@ -2758,6 +2868,7 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
          * get w/o dynamo?  This goes away if we deliver signals
          * prior to letting app do a syscall.
          */
+        kernel_ignored_blocks_sync(info);
         check_signals_pending(dcontext, info);
     }
     d_r_mutex_unlock(&info->sigblocked_lock);
@@ -6722,7 +6833,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
     /* SA_NOMASK says whether to block sig itself or not */
     if ((info->sighand->action[sig]->flags & SA_NOMASK) == 0)
         kernel_sigaddset(&blocked, sig);
-    set_blocked(dcontext, &blocked, false /*relative: OR these in*/);
+    set_blocked_and_sync(dcontext, &blocked, false /*relative: OR these in*/);
 
     /* if we were building a trace, kill it */
     if (is_building_trace(dcontext)) {
@@ -7866,7 +7977,9 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
          */
 
         /* Discard blocked signals, re-set from prev mask stored in frame. */
-        set_blocked(dcontext, SIGMASK_FROM_UCXT(ucxt), true /*absolute*/);
+        set_blocked_and_sync(dcontext, SIGMASK_FROM_UCXT(ucxt), true /*absolute*/);
+        /* As changed by set_blocked_and_sync(). */
+        sigprocmask_syscall(SIG_SETMASK, NULL, &our_mask, sizeof(our_mask));
         /* Restore DR's so sigreturn syscall won't change it. */
         *SIGMASK_FROM_UCXT(ucxt) = our_mask;
     }
@@ -7902,7 +8015,9 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
 #    ifdef ARM
         ucxt = &frame->uc; /* we leave ucxt NULL for x86: not needed there */
 #    endif
-        set_blocked(dcontext, &prevset, true /*absolute*/);
+        set_blocked_and_sync(dcontext, &prevset, true /*absolute*/);
+        /* As changed by set_blocked_and_sync(). */
+        sigprocmask_syscall(SIG_SETMASK, NULL, &our_mask, sizeof(our_mask));
         /* Restore DR's so sigreturn syscall won't change it. */
         convert_rt_mask_to_nonrt(frame, &our_mask);
     }

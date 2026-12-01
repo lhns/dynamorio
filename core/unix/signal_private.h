@@ -489,6 +489,10 @@ typedef struct _thread_sig_info_t {
      * updates instead of a mutex.)
      */
     kernel_sigset_t app_sigblocked;
+    /* The signals the kernel ignores for the app that we block in the kernel too, as
+     * the app blocks them (kernel_ignored_blocks_sync()).
+     */
+    kernel_sigset_t kernel_blocked_for_app;
     mutex_t sigblocked_lock;
     /* This is a not-guaranteed-accurate indicator of whether we're inside an
      * app signal handler.  We can't know for sure when a handler ends if the
