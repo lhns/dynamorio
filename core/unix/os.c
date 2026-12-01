@@ -3118,6 +3118,10 @@ typedef struct {
 } vfork_watch_t;
 DECLARE_NEVERPROT_VAR(volatile int vfork_children_watched, 0);
 DECLARE_NEVERPROT_VAR(static vfork_watch_t vfork_watch[VFORK_WATCH_SLOTS], { { 0 } });
+/* Vfork children running with no slot free for them: while any does, no exec'd child is
+ * cleaned up (cleanup_after_vfork_execve()), as one of them may still be in its execve.
+ */
+DECLARE_NEVERPROT_VAR(static volatile int vfork_unwatched, 0);
 /* The status a process ends with when a vfork child died holding a DR lock. */
 #    define VFORK_CHILD_KILLED_EXIT 89
 /* How long a SIGKILL of a vfork child waits for it to leave DR's locks or its exit. */
@@ -3260,6 +3264,21 @@ vfork_watch_begin(byte *dstack, int held)
         }
     }
     return -1;
+}
+
+/* Whether a vfork child on dstack (its top, or any address on it) is still watched: its
+ * parent has not come back from the vfork yet.
+ */
+static bool
+vfork_dstack_watched(byte *dstack)
+{
+    int i;
+    for (i = 0; i < VFORK_WATCH_SLOTS; i++) {
+        byte *top = vfork_watch[i].dstack;
+        if (top != NULL && dstack <= top && dstack >= top - DYNAMORIO_STACK_SIZE)
+            return true;
+    }
+    return false;
 }
 
 /* Returns the locks the child held, or 0 if it went into DR's exit. */
@@ -6577,6 +6596,10 @@ vfork_wait_begin(dcontext_t *dcontext)
             d_r_mutex_hand_over(&thread_initexit_lock);
             ostd->vfork_child_init = VFORK_INIT_LOCKED;
             ostd->vfork_child_watch = vfork_watch_begin(ostd->vfork_child_dstack, 1) + 1;
+            if (ostd->vfork_child_watch == 0) {
+                ostd->vfork_child_unwatched = 1;
+                ATOMIC_INC(int, vfork_unwatched);
+            }
         }
         ostd->vfork_wait = VFORK_WAITING;
     }
@@ -7319,13 +7342,11 @@ handle_execve(dcontext_t *dcontext)
      * SYS_execve: but execve seems more likely to fail than termination
      * syscalls.  Our solution is to mark this thread as "execve" and hide it
      * from regular thread queries; we clean it up in the process-exiting
-     * synch_with_thread(), or if the same parent thread performs another vfork
-     * (to prevent heap accumulation from repeated vfork+execve).  Since vfork
-     * on linux suspends the parent, there cannot be any races with the execve
-     * syscall completing: there can't even be peer vfork threads, so we could
-     * set a flag and clean up in d_r_dispatch, but that seems overkill.  (If vfork
-     * didn't suspend the parent we'd need to touch a marker file or something
-     * to know the execve was finished.)
+     * synch_with_thread(), or when a thread performs another vfork (to prevent heap
+     * accumulation from repeated vfork+execve).  Vfork suspends only the parent
+     * thread: another thread can vfork while this execve is still running, so
+     * cleanup_after_vfork_execve() leaves a child alone while its parent waits for it
+     * (vfork_dstack_watched()).
      */
     mark_thread_execve(dcontext->thread_record, true);
 
@@ -7472,11 +7493,25 @@ cleanup_after_vfork_execve(dcontext_t *dcontext)
     int num_threads, i;
     if (num_execve_threads == 0)
         return;
+#ifdef LINUX
+    /* A vfork child with no watch slot may be one still in its execve. */
+    if (vfork_unwatched > 0)
+        return;
+#endif
 
     d_r_mutex_lock(&thread_initexit_lock);
     get_list_of_threads_ex(&threads, &num_threads, true /*include execve*/);
     for (i = 0; i < num_threads; i++) {
-        if (threads[i]->execve) {
+        if (threads[i]->execve
+#ifdef LINUX
+            /* Its execve may still be running, on that dstack and with our copy of its
+             * environment: its parent ends the watch once the kernel lets it go.  Freed
+             * here, another thread's new vfork child got the same dstack, and the old
+             * child's exec read freed memory.
+             */
+            && !vfork_dstack_watched(threads[i]->dcontext->dstack)
+#endif
+        ) {
             LOG(THREAD, LOG_SYSCALLS, 2, "cleaning up earlier vfork thread " TIDFMT "\n",
                 threads[i]->id);
             dynamo_other_thread_exit(threads[i]);
@@ -7504,6 +7539,10 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     int init = ostd->vfork_child_init;
     ostd->vfork_child_init = VFORK_INIT_DONE;
+    if (ostd->vfork_child_unwatched) {
+        ostd->vfork_child_unwatched = 0;
+        ATOMIC_DEC(int, vfork_unwatched);
+    }
     if (ostd->vfork_child_watch > 0) {
         int held = vfork_watch_end(ostd->vfork_child_watch - 1);
         ostd->vfork_child_watch = 0;
