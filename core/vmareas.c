@@ -5657,6 +5657,7 @@ vm_area_fragment_self_write(dcontext_t *dcontext, app_pc tag)
         /* XXX: fragment could extend into multiple areas, we should flush
          * them all to cover the written-to region (which we don't know)
          */
+        { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[0], 1, __ATOMIC_RELAXED); }
         flush_fragments_and_remove_region(dcontext, start, end - start,
                                           false /* don't own initexit_lock */,
                                           false /* keep futures */);
@@ -6223,6 +6224,7 @@ app_memory_deallocation(dcontext_t *dcontext, app_pc base, size_t size,
      */
     if (executable_vm_area_overlap(base, base + size, false /*have no lock*/)) {
         /* ok for overlap to have changed in between, flush checks again */
+        { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[1], 1, __ATOMIC_RELAXED); }
         flush_fragments_and_remove_region(dcontext, base, size, own_initexit_lock,
                                           true /*free futures*/);
 
@@ -6300,6 +6302,7 @@ static bool
 flush_and_remove_executable_vm_area(dcontext_t *dcontext, app_pc base, size_t size)
 {
     DEBUG_DECLARE(bool res;)
+    { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[2], 1, __ATOMIC_RELAXED); }
     flush_fragments_in_region_start(
         dcontext, base, size, false /* don't own initexit_lock */,
         false /* case 2236: keep futures */, true /* exec invalid */,
@@ -6795,6 +6798,7 @@ app_memory_protection_change_internal(dcontext_t *dcontext, bool update_areas,
          */
         LOG(THREAD, LOG_SYSCALLS | LOG_VMAREAS, 1,
             "WARNING: executable region being made writable and non-executable\n");
+        { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[3], 1, __ATOMIC_RELAXED); }
         flush_fragments_and_remove_region(dcontext, base, size,
                                           false /* don't own initexit_lock */,
                                           false /* case 2236: keep futures */);
@@ -10763,6 +10767,7 @@ handle_modified_code(dcontext_t *dcontext, cache_pc instr_cache_pc, app_pc instr
             /* DGC_DIAGNOSTICS: have flusher pass target to
              * vm_area_unlink_fragments to check if code was actually overwritten
              */
+            { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[4], 1, __ATOMIC_RELAXED); }
             flush_fragments_in_region_start(
                 dcontext, (app_pc)tgt_pstart, (tgt_pend + PAGE_SIZE - tgt_pstart),
                 false /* don't own initexit_lock */, false /* keep futures */,
@@ -10884,6 +10889,7 @@ handle_modified_code(dcontext_t *dcontext, cache_pc instr_cache_pc, app_pc instr
     /* DGC_DIAGNOSTICS: have flusher pass target to
      * vm_area_unlink_fragments to check if code was actually overwritten
      */
+    { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[5], 1, __ATOMIC_RELAXED); }
     flush_fragments_in_region_start(dcontext, flush_start, flush_size,
                                     false /* don't own initexit_lock */,
                                     false /* keep futures */, true /* exec invalid */,
@@ -11133,6 +11139,7 @@ vm_area_selfmod_check_clear_exec_count(dcontext_t *dcontext, fragment_t *f)
      * is from a tiny NtFlush.  If we make a sub-piece of the executable area ro,
      * the rest will remain selfmod and will eventually come here anyway.
      */
+    { extern uint64 lab_site[8]; __atomic_add_fetch(&lab_site[6], 1, __ATOMIC_RELAXED); }
     flush_fragments_in_region_start(dcontext, start, end - start,
                                     false /* don't own initexit_lock */,
                                     false /* keep futures */, true /* exec invalid */,

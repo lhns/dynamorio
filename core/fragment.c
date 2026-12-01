@@ -54,6 +54,7 @@
 uint64 lab_flushes, lab_flush_us, lab_lockwait_us, lab_nlw_calls, lab_nlw_us, lab_nlw_max_us,
     lab_nlw_max_iters, lab_nlw_iters, lab_bbs, lab_bb_us, lab_bblock_us, lab_lw_calls, lab_lw_us, lab_synch_us, lab_cbl_waits, lab_cbl_us;
 static uint64 lab_flush_t0;
+uint64 lab_site[8];
 #define LAB_ADD(v, x) __atomic_add_fetch(&(v), (x), __ATOMIC_RELAXED)
 static void
 lab_max(uint64 *m, uint64 v)
@@ -6835,13 +6836,15 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
                        "@@DRSTAT flushes=%lu flush_avg_us=%lu lockwait_avg_us=%lu "
                        "nlwait=%lu avg_us=%lu max_us=%lu iters=%lu max_iters=%lu "
                        "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu "
-                       "synch_avg_us=%lu cbl_waits=%lu cbl_avg_us=%lu\n",
+                       "synch_avg_us=%lu cbl_waits=%lu cbl_avg_us=%lu "
+                       "sites selfwrite=%lu dealloc=%lu rmexec=%lu prot=%lu modcode=%lu,%lu clearexec=%lu\n",
                        n, lab_flush_us / n, lab_lockwait_us / n, lab_nlw_calls,
                        lab_nlw_calls ? lab_nlw_us / lab_nlw_calls : 0, lab_nlw_max_us,
                        lab_nlw_iters, lab_nlw_max_iters, lab_lw_calls,
                        lab_lw_calls ? lab_lw_us / lab_lw_calls : 0, lab_bbs,
                        lab_bbs ? lab_bb_us / lab_bbs : 0, lab_bbs ? lab_bblock_us / lab_bbs : 0,
-                       lab_synch_us / n, lab_cbl_waits, lab_cbl_waits ? lab_cbl_us / lab_cbl_waits : 0);
+                       lab_synch_us / n, lab_cbl_waits, lab_cbl_waits ? lab_cbl_us / lab_cbl_waits : 0,
+                       lab_site[0], lab_site[1], lab_site[2], lab_site[3], lab_site[4], lab_site[5], lab_site[6]);
         }
     }
     global_heap_free(flush_threads,
