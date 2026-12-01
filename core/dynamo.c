@@ -175,6 +175,8 @@ mutex_t initstack_mutex IF_AARCH64(__attribute__((aligned(8))))
 byte *initstack_app_xsp VAR_IN_SECTION(NEVER_PROTECTED_SECTION) = 0;
 /* keeps track of how many threads are in cleanup_and_terminate */
 volatile int exiting_thread_count VAR_IN_SECTION(NEVER_PROTECTED_SECTION) = 0;
+/* The status dynamorio_sys_exit_group() exits with if the syscall ending us returns. */
+volatile int exit_fallback_status VAR_IN_SECTION(NEVER_PROTECTED_SECTION) = 0;
 /* Tracks newly created threads not yet on the all_threads list. */
 volatile int uninit_thread_count VAR_IN_SECTION(NEVER_PROTECTED_SECTION) = 0;
 

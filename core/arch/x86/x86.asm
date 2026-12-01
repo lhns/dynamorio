@@ -190,6 +190,7 @@ DECL_EXTERN(os_terminate_wow64_stack)
 
 /* non-functions: these make us non-PIC! (PR 212290) */
 DECL_EXTERN(exiting_thread_count)
+DECL_EXTERN(exit_fallback_status)
 DECL_EXTERN(d_r_initstack)
 DECL_EXTERN(initstack_mutex)
 DECL_EXTERN(int_syscall_address)
@@ -1377,13 +1378,15 @@ dynamorio_semaphore_next:
 #endif /* UNIX */
 
 /* exit entire group without using any stack, in case something like
- * SYS_kill via cleanup_and_terminate fails.
+ * SYS_kill via cleanup_and_terminate fails.  With exit_fallback_status, so that a
+ * process ending by a signal that did not land never reports success.
  * XXX: on 32-bit MacOS this does use the stack.
+ * XXX: 32-bit keeps status 0: it has no stack-free way to reach the variable.
  */
         DECLARE_FUNC(dynamorio_sys_exit_group)
 GLOBAL_LABEL(dynamorio_sys_exit_group:)
 #ifdef X64
-        mov      edi, 0 /* exit code: hardcoded */
+        mov      edi, DWORD SYMREF(exit_fallback_status) /* rip-relative */
 # ifdef MACOS
         mov      eax, SYS_exit
 # else

@@ -1601,11 +1601,12 @@ block_cleanup_and_terminate(dcontext_t *dcontext, int sysnum, ptr_uint_t sys_arg
      * We may still receive a suspend signal for synchronization that we may need
      * to reply to (i#2921).
      */
+    bool is_kill = sysnum == SYS_kill IF_LINUX(|| sysnum == SYS_tkill);
     if (exitproc) {
-        os_end_process_first(dcontext, sysnum == SYS_kill ? (int)sys_arg2 : 0,
-                             sysnum == SYS_kill ? 0 : (int)sys_arg1);
+        os_end_process_first(dcontext, is_kill ? (int)sys_arg2 : 0,
+                             is_kill ? 0 : (int)sys_arg1);
     }
-    if (sysnum == SYS_kill)
+    if (is_kill)
         block_all_noncrash_signals_except(NULL, 2, dcontext->sys_param0, SUSPEND_SIGNAL);
     else
         block_all_noncrash_signals_except(NULL, 1, SUSPEND_SIGNAL);
