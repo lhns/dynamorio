@@ -8461,10 +8461,11 @@ pre_system_call(dcontext_t *dcontext)
 #    ifdef MACOS
         create_clone_record(dcontext, (reg_t *)&mc->xsp, NULL, NULL);
 #    else
-        vfork_child_claim(dcontext,
-                          create_clone_record(dcontext, (reg_t *)&mc->xsp /*child uses parent sp*/,
-                                              NULL, NULL),
-                          flags);
+        void *crec = create_clone_record(
+            dcontext, (reg_t *)&mc->xsp /*child uses parent sp*/, NULL, NULL);
+        vfork_child_claim(dcontext, crec, flags);
+        /* As for a vfork-like clone (handle_clone_pre()). */
+        signal_clone_block(dcontext, crec);
 #    endif
         os_clone_pre(dcontext);
         os_new_thread_pre();
