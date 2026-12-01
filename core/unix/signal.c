@@ -1525,6 +1525,29 @@ signal_clone_block(dcontext_t *dcontext, void *clone_record)
     record->start_blocked = true;
 }
 
+/* Whether a signal the app is to get in this thread is pending: one it handles, or
+ * whose default action is not to ignore it.  Natively only such a signal ends a
+ * blocking syscall (os_restart_interrupted_syscall()).
+ */
+bool
+signal_app_delivery_pending(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (info->sigpending[sig] == NULL ||
+            kernel_sigismember(&info->app_sigblocked, sig))
+            continue;
+        kernel_sigaction_t *act = info->sighand->action[sig];
+        if (act != NULL && act->handler == (handler_t)SIG_IGN)
+            continue;
+        if ((act == NULL || act->handler == (handler_t)SIG_DFL) &&
+            default_action[sig] == DEFAULT_IGNORE)
+            continue;
+        return true;
+    }
+    return false;
+}
+
 void
 signal_clone_unblock(dcontext_t *dcontext)
 {
@@ -5371,6 +5394,12 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 sc->SC_XIP += syslen;
                 sc->SC_RETURN_REG = -EINTR;
                 pc = (byte *)sc->SC_XIP;
+#if defined(LINUX) && defined(X86) && defined(X64)
+                /* Our EINTR: unless the signal is delivered, the syscall runs again
+                 * (os_restart_interrupted_syscall()).
+                 */
+                ostd->syscall_eintr_by_us = true;
+#endif
             }
         }
         /* This could come from another thread's SYS_kill (via our gen do_syscall) */
@@ -6220,6 +6249,15 @@ main_signal_handler_C(byte *xsp)
      */
     ASSERT(tr == NULL || tr->under_dynamo_control || IS_CLIENT_THREAD(dcontext) ||
            sig == SUSPEND_SIGNAL);
+#if defined(LINUX) && defined(X86) && defined(X64)
+    /* We ended a blocking syscall that does not restart itself: natively only a
+     * signal the app gets would have (os_restart_interrupted_syscall()).
+     */
+    if (dcontext != GLOBAL_DCONTEXT && get_at_syscall(dcontext) &&
+        sc->SC_RETURN_REG == -EINTR &&
+        is_after_syscall_address(dcontext, (cache_pc)sc->SC_XIP))
+        ((os_thread_data_t *)dcontext->os_field)->syscall_eintr_by_us = true;
+#endif
 
     LOG(THREAD, LOG_ASYNCH, level,
         "\nmain_signal_handler: thread=%d, sig=%d, xsp=" PFX ", retaddr=" PFX "\n",
