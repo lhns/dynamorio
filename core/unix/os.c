@@ -7318,6 +7318,13 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
     int init = ostd->vfork_child_init;
     ostd->vfork_child_init = VFORK_INIT_DONE;
     if (ostd->vfork_child_watch > 0) {
+        /* DIAG (lab only): what each dead child held, and where it was. */
+        if (child > 0) {
+            print_file(STDERR, "@@K init=%d held=%d exiting=%d tid=%d\n", init,
+                       vfork_watch[ostd->vfork_child_watch - 1].held,
+                       vfork_watch[ostd->vfork_child_watch - 1].exiting,
+                       vfork_watch[ostd->vfork_child_watch - 1].tid);
+        }
         int held = vfork_watch_end(ostd->vfork_child_watch - 1);
         ostd->vfork_child_watch = 0;
         /* Beyond the lock taken for it: whatever it held stays held, maybe half
