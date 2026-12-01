@@ -2247,6 +2247,9 @@ handle_post_system_call(dcontext_t *dcontext)
     /* i#1661: ensure we set the right pc for dr_get_mcontext() */
     get_mcontext(dcontext)->pc = dcontext->asynch_target;
 
+#    if defined(LINUX) && defined(X86) && defined(X64)
+    os_syscall_eintr_pre_post(dcontext);
+#    endif
     post_system_call(dcontext);
 
     /* restore state for continuation in instruction after syscall */
@@ -2264,6 +2267,9 @@ handle_post_system_call(dcontext_t *dcontext)
 #    else
     if (!skip_adjust)
         adjust_syscall_continuation(dcontext);
+#    endif
+#    if defined(LINUX) && defined(X86) && defined(X64)
+    os_restart_interrupted_syscall(dcontext);
 #    endif
     set_fcache_target(dcontext, dcontext->asynch_target);
 #    ifdef WINDOWS

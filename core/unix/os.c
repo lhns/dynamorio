@@ -6596,6 +6596,154 @@ vfork_wait_end(dcontext_t *dcontext)
 }
 #endif
 
+#if defined(LINUX) && defined(X86) && defined(X64)
+/* Restarting a blocking syscall our signal handler interrupted.  Natively a signal the
+ * app ignores, or one that is blocked, never ends a syscall: the kernel drops it when
+ * it is sent, or keeps it pending.  Our handler takes every signal, and the kernel
+ * then ends a syscall it does not restart itself (nanosleep, poll, epoll_wait, futex
+ * with a timeout, select, sigsuspend, ...) with EINTR.  Unless the app is to get a
+ * signal for it, we run the syscall again, with what is left of a relative timeout.
+ * The kernel itself writes what is left into the timeouts of select, pselect6 and
+ * ppoll.
+ */
+#    define RESTART_CLOCK_MONOTONIC 1
+#    define RESTART_TIMER_ABSTIME 1
+#    define RESTART_FUTEX_CMD(op) ((op) & ~(128 /*PRIVATE*/ | 256 /*CLOCK_REALTIME*/))
+enum { TIMEOUT_NONE, TIMEOUT_TIMESPEC, TIMEOUT_MS };
+
+/* The syscall's relative timeout: which argument, its kind and its clock. */
+static int
+syscall_relative_timeout(dcontext_t *dcontext, int *param, int *clock)
+{
+    *clock = RESTART_CLOCK_MONOTONIC;
+    switch (dcontext->sys_num) {
+    case SYS_nanosleep: *param = 0; return TIMEOUT_TIMESPEC;
+    case SYS_clock_nanosleep:
+        if (TESTANY(RESTART_TIMER_ABSTIME, sys_param(dcontext, 1)))
+            return TIMEOUT_NONE;
+        *clock = (int)sys_param(dcontext, 0);
+        *param = 2;
+        return TIMEOUT_TIMESPEC;
+    case SYS_poll:
+        *param = 2;
+        return (int)sys_param(dcontext, 2) > 0 ? TIMEOUT_MS : TIMEOUT_NONE;
+    case SYS_epoll_wait:
+    case SYS_epoll_pwait:
+        *param = 3;
+        return (int)sys_param(dcontext, 3) > 0 ? TIMEOUT_MS : TIMEOUT_NONE;
+#    ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+        *param = 3;
+        return sys_param(dcontext, 3) != 0 ? TIMEOUT_TIMESPEC : TIMEOUT_NONE;
+#    endif
+    case SYS_rt_sigtimedwait:
+        *param = 2;
+        return sys_param(dcontext, 2) != 0 ? TIMEOUT_TIMESPEC : TIMEOUT_NONE;
+    case SYS_futex:
+        /* FUTEX_WAIT's timeout is relative, the other operations' absolute. */
+        if (RESTART_FUTEX_CMD((int)sys_param(dcontext, 1)) != 0 /*FUTEX_WAIT*/ ||
+            sys_param(dcontext, 3) == 0)
+            return TIMEOUT_NONE;
+        *param = 3;
+        return TIMEOUT_TIMESPEC;
+    }
+    return TIMEOUT_NONE;
+}
+
+/* From pre_system_call(): a new syscall, or the restart of one. */
+static void
+syscall_restart_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    int param, clock;
+    ostd->syscall_eintr_by_us = false;
+    if (ostd->syscall_restarting)
+        return; /* The first try's start stays. */
+    if (syscall_relative_timeout(dcontext, &param, &clock) != TIMEOUT_NONE)
+        dynamorio_syscall(SYS_clock_gettime, 2, clock, &ostd->syscall_start);
+}
+
+/* From post_system_call(): the app's argument comes back before anyone looks. */
+static void
+syscall_restart_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    ostd->syscall_restarting = false;
+    if (ostd->restart_param != 0) {
+        set_syscall_param(dcontext, ostd->restart_param - 1, ostd->restart_param_value);
+        ostd->restart_param = 0;
+    }
+}
+
+/* From handle_post_system_call() before post_system_call(), while the signal mask the
+ * syscall ran with is still in place (ppoll, pselect6, epoll_pwait and sigsuspend set
+ * their own): a signal the app gets under it ended the syscall, as natively.
+ */
+void
+os_syscall_eintr_pre_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext))
+        ostd->syscall_eintr_by_us = false;
+}
+
+/* From handle_post_system_call(), with dcontext->asynch_target the pc after the
+ * syscall: sets up the syscall to run again if our handler ended it with EINTR and no
+ * signal of the app's is to be delivered for it, under the syscall's mask
+ * (os_syscall_eintr_pre_post()) or the app's again.
+ */
+bool
+os_restart_interrupted_syscall(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    byte insn[2];
+    app_pc pc = dcontext->asynch_target - 2;
+    int param, clock, kind;
+    if (!ostd->syscall_eintr_by_us)
+        return false;
+    ostd->syscall_eintr_by_us = false;
+    if ((ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR || dcontext->sys_was_int ||
+        signal_app_delivery_pending(dcontext))
+        return false;
+    /* The app's own syscall instruction. */
+    if (!d_r_safe_read(pc, sizeof(insn), insn) || insn[0] != 0x0f || insn[1] != 0x05)
+        return false;
+    kind = syscall_relative_timeout(dcontext, &param, &clock);
+    if (kind != TIMEOUT_NONE) {
+        os_timespec_t now, req;
+        int64 left;
+        dynamorio_syscall(SYS_clock_gettime, 2, clock, &now);
+        int64 elapsed = (now.tv_sec - ostd->syscall_start.tv_sec) * 1000000000LL +
+            now.tv_nsec - ostd->syscall_start.tv_nsec;
+        if (kind == TIMEOUT_MS)
+            left = (int64)(int)sys_param(dcontext, param) * 1000000LL - elapsed;
+        else {
+            if (!d_r_safe_read((void *)sys_param(dcontext, param), sizeof(req), &req))
+                return false;
+            left = (int64)req.tv_sec * 1000000000LL + req.tv_nsec - elapsed;
+        }
+        if (left < 0)
+            left = 0;
+        ostd->restart_param = param + 1;
+        ostd->restart_param_value = sys_param(dcontext, param);
+        if (kind == TIMEOUT_MS)
+            set_syscall_param(dcontext, param, (reg_t)((left + 999999) / 1000000));
+        else {
+            ostd->restart_timeout.tv_sec = (long)(left / 1000000000LL);
+            ostd->restart_timeout.tv_nsec = (long)(left % 1000000000LL);
+            set_syscall_param(dcontext, param, (reg_t)&ostd->restart_timeout);
+        }
+    }
+    LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "restarting syscall %d after our EINTR\n",
+        dcontext->sys_num);
+    MCXT_SYSNUM_REG(mc) = dcontext->sys_num;
+    dcontext->asynch_target = pc;
+    ostd->syscall_restarting = true;
+    return true;
+}
+#endif
+
 bool
 was_thread_create_syscall(dcontext_t *dcontext)
 {
@@ -8175,6 +8323,9 @@ pre_system_call(dcontext_t *dcontext)
      * in syscall itself)
      */
     dcontext->sys_num = os_normalized_sysnum((int)MCXT_SYSNUM_REG(mc), NULL, dcontext);
+#if defined(LINUX) && defined(X86) && defined(X64)
+    syscall_restart_pre(dcontext);
+#endif
 
     RSTATS_INC(pre_syscall);
     DOSTATS({
@@ -9871,6 +10022,9 @@ post_system_call(dcontext_t *dcontext)
     RSTATS_INC(post_syscall);
 #ifdef LINUX
     vfork_wait_end(dcontext);
+#endif
+#if defined(LINUX) && defined(X86) && defined(X64)
+    syscall_restart_post(dcontext);
 #endif
 
     old_whereami = dcontext->whereami;
