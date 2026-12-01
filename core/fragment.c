@@ -6830,8 +6830,7 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
             print_file(STDERR,
                        "@@DRSTAT flushes=%lu flush_avg_us=%lu lockwait_avg_us=%lu "
                        "nlwait=%lu avg_us=%lu max_us=%lu iters=%lu max_iters=%lu "
-                       "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu
-",
+                       "lwait=%lu avg_us=%lu bbs=%lu bb_avg_us=%lu bblock_avg_us=%lu\n",
                        n, lab_flush_us / n, lab_lockwait_us / n, lab_nlw_calls,
                        lab_nlw_calls ? lab_nlw_us / lab_nlw_calls : 0, lab_nlw_max_us,
                        lab_nlw_iters, lab_nlw_max_iters, lab_lw_calls,
