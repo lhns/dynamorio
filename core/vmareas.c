@@ -568,6 +568,8 @@ typedef struct _multi_entry_t {
     /* need to be able to look up vmarea: area not stored since vmareas
      * shift and merge, so we store original pc */
     app_pc pc;
+    /* LAB ONLY: kept through the poison */
+    uint vmp_owner, vmp_aseq;
 } multi_entry_t;
 
 /* LAB ONLY (lab-vmpoison): poison multi_entry_t on free, recording who freed it, and
@@ -582,11 +584,30 @@ volatile uint vmp_seq_pub; /* LAB ONLY: vmp_seq read from monitor.c */
 volatile uint vmp_nl[0x10000], vmp_emit_nl[0x10000], vmp_emit_stage[0x10000];
 volatile uint vmp_ab_by[0x10000], vmp_ab_cbl[0x10000], vmp_ab_seq[0x10000];
 void *volatile vmp_ab_caller[0x10000];
+/* LAB ONLY: per aborting thread (tid & 0xffff): its last trace_abort's target, whether
+ * foreign, caller, trace tag, list head and free seq; and the fragment each thread is
+ * adding in vm_area_add_fragment.
+ */
+volatile uint vmp_la_tgt[0x10000], vmp_la_foreign[0x10000], vmp_la_seq[0x10000];
+void *volatile vmp_la_caller[0x10000];
+void *volatile vmp_la_tag[0x10000];
+void *volatile vmp_la_head[0x10000];
+static fragment_t *volatile vmp_cur_f[0x10000];
+static volatile uint vmp_aseq_ctr;
 static void
 vmp_report(fragment_t *e, const char *where, int k)
 {
     multi_entry_t *m = (multi_entry_t *)e;
     uint t = (uint)d_r_get_thread_id() & 0xffff;
+    uint ft = (uint)(ptr_uint_t)m->prev_vmarea & 0xffff;
+    fragment_t *cf = vmp_cur_f[t];
+    print_file(STDERR,
+               "VMPDIAG3 entry owner %d aseq %d; adding tag " PFX " trace %d; freer's last abort:"
+               " tgt %d foreign %d caller " PFX " tag " PFX " head " PFX " seq %d\n",
+               (int)m->vmp_owner, (int)m->vmp_aseq, cf == NULL ? NULL : cf->tag,
+               cf == NULL ? -1 : (int)TESTANY(FRAG_IS_TRACE, cf->flags), (int)vmp_la_tgt[ft],
+               (int)vmp_la_foreign[ft], vmp_la_caller[ft], vmp_la_tag[ft], vmp_la_head[ft],
+               (int)vmp_la_seq[ft]);
     print_file(STDERR,
                "VMPDIAG nl_since_emit %d stage %d; abort by tid %d caller " PFX
                " tgt_couldbelinking %d seq %d\n",
@@ -5979,6 +6000,8 @@ prepend_fraglist(dcontext_t *dcontext, vm_area_t *area, app_pc entry_pc, app_pc 
     if (dcontext == GLOBAL_DCONTEXT) /* shared */
         e->flags |= FRAG_SHARED;
     e->f = (fragment_t *)tag; /* placeholder */
+    e->vmp_owner = (uint)d_r_get_thread_id();
+    e->vmp_aseq = __sync_add_and_fetch(&vmp_aseq_ctr, 1);
     e->pc = entry_pc;
     if (prev != NULL)
         FRAG_ALSO_ASSIGN(prev, entry);
@@ -8588,6 +8611,7 @@ vm_area_add_fragment(dcontext_t *dcontext, fragment_t *f, void *vmlist)
 
     /* swap f for the first multi_entry_t (the one in region of f->tag) */
     ASSERT(entry != NULL);
+    vmp_cur_f[(uint)d_r_get_thread_id() & 0xffff] = f;
     VMP_CHK(entry, "add_fragment", 0);
     VMP_CHK(FRAG_PREV(entry), "add_fragment", 1);
     VMP_CHK(FRAG_NEXT(entry), "add_fragment", 2);
@@ -8631,8 +8655,22 @@ vm_area_add_fragment(dcontext_t *dcontext, fragment_t *f, void *vmlist)
     ASSERT(area_contains_frag_pc(area, entry));
 
     prev = FRAG_ALSO(entry);
-    nonpersistent_heap_free(MULTI_ALLOC_DC(dcontext, entry->flags), entry,
-                            sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
+    {
+        /* LAB ONLY: stamp the head's free too; pc 1 marks this site */
+        dcontext_t *vmp_dc = MULTI_ALLOC_DC(dcontext, entry->flags);
+        multi_entry_t *m = (multi_entry_t *)entry;
+        if (DYNAMO_OPTION(lab_poison) == 1) {
+            m->flags = VMP_MAGIC;
+            m->next_vmarea = (fragment_t *)__builtin_return_address(0);
+            m->pc = (app_pc)1;
+            m->prev_vmarea = (fragment_t *)(ptr_uint_t)d_r_get_thread_id();
+            m->also_vmarea = (fragment_t *)(ptr_uint_t)__sync_add_and_fetch(&vmp_seq, 1);
+            vmp_seq_pub = vmp_seq;
+        }
+        nonpersistent_heap_free(vmp_dc, entry,
+                                sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
+    }
+    vmp_cur_f[(uint)d_r_get_thread_id() & 0xffff] = NULL;
     entry = prev;
 
     DOSTATS({

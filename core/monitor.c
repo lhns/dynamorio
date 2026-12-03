@@ -2372,6 +2372,19 @@ trace_abort(dcontext_t *dcontext)
 
     if (md->trace_tag == NULL && md->last_copy == NULL)
         return; /* NOT in trace selection mode */
+    {
+        extern volatile uint vmp_la_tgt[], vmp_la_foreign[], vmp_la_seq[];
+        extern void *volatile vmp_la_caller[], *volatile vmp_la_tag[],
+            *volatile vmp_la_head[];
+        extern volatile uint vmp_seq_pub;
+        uint me = (uint)d_r_get_thread_id() & 0xffff;
+        vmp_la_tgt[me] = (uint)dcontext->owning_thread;
+        vmp_la_foreign[me] = foreign;
+        vmp_la_caller[me] = __builtin_return_address(0);
+        vmp_la_tag[me] = md->trace_tag;
+        vmp_la_head[me] = md->trace_vmlist;
+        vmp_la_seq[me] = vmp_seq_pub;
+    }
     if (foreign && md->trace_vmlist != NULL) {
         extern volatile uint vmp_ab_by[], vmp_ab_cbl[], vmp_ab_seq[];
         extern void *volatile vmp_ab_caller[];
