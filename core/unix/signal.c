@@ -7407,13 +7407,22 @@ terminate_via_kill(dcontext_t *dcontext)
         if (dynamo_exited)
             set_exit_signal_action(exit_kill_signal);
     }
-    block_cleanup_and_terminate(
-        dcontext, SYS_kill,
-        /* Pass -pid in case main thread has exited
-         * in which case will get -ESRCH
-         */
-        IF_VMX86(os_in_vmkernel_userworld() ? -(int)get_process_id() :) get_process_id(),
-        dcontext->sys_param0, exit_process, 0, 0);
+    /* To this thread, not the process: the kernel then takes the signal as the syscall
+     * returns.  Sent to the process, a core-dumping signal is taken by whichever thread
+     * dequeues it, and the exit_group(0) that follows a returning kill can win first:
+     * status 0 for a process that died of the signal.  Should it not land, exit with
+     * the status a shell shows for it (dynamorio_sys_exit_group()).
+     */
+    exit_fallback_status = 128 + (int)dcontext->sys_param0;
+    block_cleanup_and_terminate(dcontext, IF_LINUX_ELSE(SYS_tkill, SYS_kill),
+                                IF_LINUX_ELSE(get_sys_thread_id(),
+                                              /* Pass -pid in case main thread has exited
+                                               * in which case will get -ESRCH
+                                               */
+                                              IF_VMX86(os_in_vmkernel_userworld()
+                                                           ? -(int)get_process_id()
+                                                           :) get_process_id()),
+                                dcontext->sys_param0, exit_process, 0, 0);
     ASSERT_NOT_REACHED();
 }
 

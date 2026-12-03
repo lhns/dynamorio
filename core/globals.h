@@ -494,6 +494,7 @@ extern byte *exception_stack;
  * if any threads could still be using shared resources even if they aren't on
  * the all_threads list */
 extern volatile int exiting_thread_count;
+extern volatile int exit_fallback_status;
 /* Tracks newly created threads not yet on the all_threads list. */
 extern volatile int uninit_thread_count;
 
