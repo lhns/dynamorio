@@ -3137,7 +3137,7 @@ DECLARE_NEVERPROT_VAR(static int vfork_last_held[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_went_on_stopped[VFORK_WATCH_SLOTS], { 0 });
 /* diag v4: the child's notes in order, with the TSC, and the gate's xchg and read. */
 #    define EVLOG_N 32
-typedef struct { uint64 tsc; void *addr; short op, held, stop, pad; } evlog_t;
+typedef struct { uint64 tsc; void *addr; byte *sp; short op, held, stop, pad; } evlog_t;
 DECLARE_NEVERPROT_VAR(static evlog_t vfork_evlog[VFORK_WATCH_SLOTS][EVLOG_N], { { { 0 } } });
 DECLARE_NEVERPROT_VAR(static int vfork_evlog_n[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static uint64 vfork_gate_xchg_tsc[VFORK_WATCH_SLOTS], { 0 });
@@ -3155,6 +3155,7 @@ evlog_add(int i, int op, void *addr, int held, int stop)
     evlog_t *e = &vfork_evlog[i][vfork_evlog_n[i] % EVLOG_N];
     e->tsc = evlog_tsc();
     e->addr = addr;
+    GET_STACK_PTR(e->sp);
     e->op = (short)op;
     e->held = (short)held;
     e->stop = (short)stop;
@@ -7686,12 +7687,13 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
             {
                 int en = vfork_evlog_n[slot];
                 uint64 x = vfork_gate_xchg_tsc[slot];
-                print_file(STDERR, "@@V events=%d gate_read-xchg=%d\n", en,
-                           (int)(vfork_gate_read_tsc[slot] - x));
+                print_file(STDERR, "@@V events=%d gate_read-xchg=%d top=%p size=%d\n", en,
+                           (int)(vfork_gate_read_tsc[slot] - x), ostd->vfork_child_dstack,
+                           (int)DYNAMORIO_STACK_SIZE);
                 for (int k = en > EVLOG_N ? en - EVLOG_N : 0; k < en; k++) {
                     evlog_t *e = &vfork_evlog[slot][k % EVLOG_N];
-                    print_file(STDERR, "@@V %d op=%d held=%d stop=%d lock=%p dt=%d\n", k,
-                               e->op, e->held, e->stop, e->addr,
+                    print_file(STDERR, "@@V %d op=%d held=%d stop=%d lock=%p sp=%p dt=%d\n", k,
+                               e->op, e->held, e->stop, e->addr, e->sp,
                                x == 0 ? 0 : (int)((int64)(e->tsc - x)));
                 }
             }
