@@ -4250,12 +4250,11 @@ static void
 hp_poison(heap_pc p)
 {
     ptr_uint_t *w = (ptr_uint_t *)p;
-    ptr_uint_t probe;
-    ptr_uint_t *sp = &probe;
+    ptr_uint_t *sp = (ptr_uint_t *)__builtin_frame_address(0);
     int i, n = 0;
     w[1] = HP_MAGIC ^ ((ptr_uint_t)d_r_get_thread_id() << 32);
     w[2] = w[3] = w[4] = 0;
-    for (i = 1; i < 24 && n < 3; i++) {
+    for (i = 0; i < 24 && n < 3; i++) {
         if (is_in_dynamo_dll((app_pc)sp[i]))
             w[2 + n++] = sp[i];
     }
