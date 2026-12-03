@@ -594,6 +594,38 @@ void *volatile vmp_la_tag[0x10000];
 void *volatile vmp_la_head[0x10000];
 static fragment_t *volatile vmp_cur_f[0x10000];
 static volatile uint vmp_aseq_ctr;
+/* LAB ONLY: ring of multi_entry_t frees, to find a block's earlier free once reused */
+typedef struct {
+    void *addr, *who;
+    uint tid, seq, owner, aseq;
+} vmp_ring_t;
+static vmp_ring_t vmp_ring[0x10000];
+static volatile uint vmp_ring_idx;
+static void
+vmp_ring_add(multi_entry_t *m, void *who, uint seq)
+{
+    uint i = __sync_fetch_and_add(&vmp_ring_idx, 1) & 0xffff;
+    vmp_ring[i].addr = m;
+    vmp_ring[i].who = who;
+    vmp_ring[i].tid = (uint)d_r_get_thread_id();
+    vmp_ring[i].seq = seq;
+    vmp_ring[i].owner = m->vmp_owner;
+    vmp_ring[i].aseq = m->vmp_aseq;
+}
+static void
+vmp_ring_dump(void *addr)
+{
+    uint n = vmp_ring_idx, k, found = 0;
+    for (k = 1; k <= 0x10000 && k <= n && found < 4; k++) {
+        vmp_ring_t *r = &vmp_ring[(n - k) & 0xffff];
+        if (r->addr != addr)
+            continue;
+        found++;
+        print_file(STDERR,
+                   "VMPRING " PFX " freed by tid %d seq %d who " PFX " owner %d aseq %d\n",
+                   addr, (int)r->tid, (int)r->seq, r->who, (int)r->owner, (int)r->aseq);
+    }
+}
 static void
 vmp_report(fragment_t *e, const char *where, int k)
 {
@@ -8666,6 +8698,7 @@ vm_area_add_fragment(dcontext_t *dcontext, fragment_t *f, void *vmlist)
             m->prev_vmarea = (fragment_t *)(ptr_uint_t)d_r_get_thread_id();
             m->also_vmarea = (fragment_t *)(ptr_uint_t)__sync_add_and_fetch(&vmp_seq, 1);
             vmp_seq_pub = vmp_seq;
+            vmp_ring_add(m, (void *)1, (uint)(ptr_uint_t)m->also_vmarea);
         }
         nonpersistent_heap_free(vmp_dc, entry,
                                 sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
@@ -9098,6 +9131,7 @@ remove_fraglist_entry_ex(dcontext_t *dcontext, fragment_t *entry, vm_area_t *are
         m->prev_vmarea = (fragment_t *)(ptr_uint_t)d_r_get_thread_id();
         m->also_vmarea = (fragment_t *)(ptr_uint_t)__sync_add_and_fetch(&vmp_seq, 1);
         vmp_seq_pub = vmp_seq;
+        vmp_ring_add(m, who, (uint)(ptr_uint_t)m->also_vmarea);
     vmp_free:
         nonpersistent_heap_free(vmp_dc, entry,
                                 sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
@@ -9228,6 +9262,19 @@ vm_area_remove_fragment(dcontext_t *dcontext, fragment_t *f)
 
     entry = f;
     while (entry != NULL) {
+        if (DYNAMO_OPTION(lab_poison) == 1 && multi && FRAG_MULTI(entry) &&
+            entry->flags != VMP_MAGIC &&
+            ((multi_entry_t *)entry)->vmp_owner != ((multi_entry_t *)f)->vmp_owner) {
+            print_file(STDERR,
+                       "VMPCROSS list " PFX " owner %d aseq %d reaches " PFX
+                       " owner %d aseq %d; now tid %d seq %d\n",
+                       f, (int)((multi_entry_t *)f)->vmp_owner,
+                       (int)((multi_entry_t *)f)->vmp_aseq, entry,
+                       (int)((multi_entry_t *)entry)->vmp_owner,
+                       (int)((multi_entry_t *)entry)->vmp_aseq, d_r_get_thread_id(),
+                       vmp_seq);
+            vmp_ring_dump(entry);
+        }
         DOLOG(5, LOG_VMAREAS, { print_entry(dcontext, entry, "\tremoving "); });
         /* from vm_area_destroy_list we can end up deleting a multi-init */
         ASSERT(FRAG_FRAG(entry) == match);
