@@ -10521,8 +10521,10 @@ post_system_call(dcontext_t *dcontext)
                 set_syscall_param(dcontext, SYSCALL_PARAM_CLONE_STACK,
                                   dcontext->sys_param1);
             }
-            if (TESTANY(CLONE_VFORK, cflags))
+            if (TESTANY(CLONE_VFORK, cflags)) {
                 cleanup_after_vfork_child_death(dcontext, MCXT_SYSCALL_RES(mc));
+                signal_diag_vfork_returned(dcontext, MCXT_SYSCALL_RES(mc));
+            }
         } else if (sysnum == SYS_clone3 && dcontext->sys_param1 != 0) {
             /* A fork that ran on DR's copy of clone_args, in the parent and in the child. */
 #    ifdef X86
@@ -10577,6 +10579,7 @@ post_system_call(dcontext_t *dcontext)
             }
             /* i#2089: we already restored the DR tls in os_clone_post() */
             cleanup_after_vfork_child_death(dcontext, MCXT_SYSCALL_RES(mc));
+            signal_diag_vfork_returned(dcontext, MCXT_SYSCALL_RES(mc));
         }
         break;
     }

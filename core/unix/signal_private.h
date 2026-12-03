@@ -542,6 +542,10 @@ typedef struct _thread_sig_info_t {
 #ifdef RETURN_AFTER_CALL
     app_pc signal_restorer_retaddr; /* last signal restorer, known ret exception */
 #endif
+    /* Lab only: the mcontext at the last vfork's return, and deliveries left to print. */
+    int diag_armed;
+    int diag_sr;
+    priv_mcontext_t diag_ret;
 } thread_sig_info_t;
 
 /***************************************************************************

@@ -1554,6 +1554,49 @@ signal_app_delivery_pending(dcontext_t *dcontext)
  * registers of then, wherever the thread has got to: a wait4 ran again for a child
  * already reaped and returned ECHILD from inside posix_spawn.
  */
+/* Lab only: what a signal delivered after a vfork's return will restore. */
+void
+signal_diag_vfork_returned(dcontext_t *dcontext, ptr_int_t child)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    int pend = 0, pend_sc = 0;
+    if (info == NULL)
+        return;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        for (sigpending_t *p = info->sigpending[sig]; p != NULL; p = p->next) {
+            pend++;
+            if (p->use_sigcontext)
+                pend_sc++;
+        }
+    }
+    info->diag_ret = *mc;
+    info->diag_armed = 3;
+    print_file(STDERR,
+               "@@R tid %d child %d pc " PFX " sp " PFX " rbp " PFX " r12 " PFX
+               " rbx " PFX " next " PFX " pend %d sc %d \n",
+               d_r_get_thread_id(), (int)child, mc->pc, mc->xsp, mc->xbp, mc->r12, mc->xbx,
+               dcontext->next_tag, pend, pend_sc);
+}
+
+static void
+diag_delivery(dcontext_t *dcontext, thread_sig_info_t *info, int sig, sigcontext_t *sc,
+              const char *where, int use_sc)
+{
+    if (info->diag_armed <= 0)
+        return;
+    info->diag_armed--;
+    info->diag_sr = 1;
+    print_file(STDERR,
+               "@@D tid %d sig %d %s use_sc %d sc pc " PFX " sp " PFX " rbp " PFX
+               " r12 " PFX " rbx " PFX " r13 " PFX " | ret pc " PFX " sp " PFX
+               " rbp " PFX " r12 " PFX " rbx " PFX " r13 " PFX "\n",
+               d_r_get_thread_id(), sig, where, use_sc, sc->SC_XIP, sc->SC_XSP,
+               sc->SC_XBP, sc->r12, sc->SC_XBX, sc->r13, info->diag_ret.pc,
+               info->diag_ret.xsp, info->diag_ret.xbp, info->diag_ret.r12,
+               info->diag_ret.xbx, info->diag_ret.r13);
+}
+
 void
 signal_forget_syscall_restart(dcontext_t *dcontext)
 {
@@ -6638,6 +6681,7 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
     LOG(THREAD, LOG_ASYNCH, 3, "\tcopied frame from " PFX " to " PFX "\n", our_frame,
         xsp);
     sigcontext_t *app_sc = get_sigcontext_from_app_frame(info, sig, (void *)xsp);
+    diag_delivery(dcontext, info, sig, app_sc, "cache", 0);
 
     /* Because of difficulties determining when/if a signal handler
      * returns, we do what the kernel does: abandon all of our current
@@ -6879,6 +6923,7 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
     copy_frame_to_stack(dcontext, info, sig, frame, xsp, true /*pending*/);
     /* now point at the app's frame */
     sc = get_sigcontext_from_app_frame(info, sig, (void *)xsp);
+    diag_delivery(dcontext, info, sig, sc, "dispatch", info->sigpending[sig] == NULL ? -1 : info->sigpending[sig]->use_sigcontext);
 
     ASSERT(info->sighand->action[sig] != NULL);
 
@@ -7991,6 +8036,14 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
 #    endif
         sc = get_sigcontext_from_app_frame(info, sig, (void *)frame);
         ucxt = &frame->uc;
+        if (info->diag_sr) {
+            info->diag_sr = 0;
+            print_file(STDERR,
+                       "@@Z tid %d sig %d sigreturn to pc " PFX " sp " PFX " rbp " PFX
+                       " r12 " PFX " rbx " PFX "\n",
+                       d_r_get_thread_id(), sig, sc->SC_XIP, sc->SC_XSP, sc->SC_XBP,
+                       sc->r12, sc->SC_XBX);
+        }
         /* Check again for the magic words. See the i#3812 comment above. */
         IF_X86(ASSERT(
             (sc->fpstate->sw_reserved.magic1 == 0 &&
