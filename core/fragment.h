@@ -535,6 +535,12 @@ typedef struct _per_thread_t {
     bool soon_to_be_linking; /* tells flusher thread is at cache exit synch */
     /* for shared_deletion protocol */
     uint flushtime_last_update;
+    /* Set while the thread is marked execve (mark_thread_execve()): pending
+     * deletions after flushtime_hidden did not count it, so it must not decrement
+     * them.
+     */
+    bool flushes_hidden;
+    uint flushtime_hidden;
     /* for syscalls_synch_flush, only used to cache whether a thread was at
      * a syscall during early flushing stages for use in later stages.
      * not used while not flushing.
@@ -1046,6 +1052,16 @@ get_flushtime_last_update(dcontext_t *dcontext);
 
 void
 set_flushtime_last_update(dcontext_t *dcontext, uint val);
+
+void
+fragment_thread_hide_from_flushes(dcontext_t *dcontext, bool hide);
+
+void
+fragment_thread_settle_hidden_flushes(dcontext_t *dcontext);
+
+bool
+fragment_thread_owes_pending(dcontext_t *dcontext, uint flushtime_deleted,
+                             bool listed);
 
 /* caller must hold shared_cache_flush_lock */
 void

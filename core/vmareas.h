@@ -725,6 +725,9 @@ vm_area_flush_fragments(dcontext_t *dcontext, fragment_t *was_I_flushed);
 bool
 vm_area_check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed);
 
+bool
+vm_area_check_shared_pending_listed(dcontext_t *dcontext);
+
 /* Assumes that all threads are suspended at safe synch points.
  * Deletes all fine fragments and coarse units in [start, end).
  */
