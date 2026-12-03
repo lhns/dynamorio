@@ -7624,8 +7624,7 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        init, stopped, parked, n, get_dynamorio_dll_start());
             print_file(STDERR,
                        "@@E gate exit=%d held=%d ms=%d calls=%d unmatched=%d at %p "
-                       "min_held=%d
-",
+                       "min_held=%d\n",
                        gexit, gheld, gms, gcalls, unm, unma, minh);
             for (int k = 0; k < n && k < LEDGER_N; k++) {
                 print_file(STDERR, "@@L lock=%p ret=%p\n", vfork_ledger[slot][k].addr,
