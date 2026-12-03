@@ -2529,6 +2529,26 @@ dr_exit_process(int exit_code)
         dr_api_exit = true;
         SELF_PROTECT_DATASEC(DATASEC_RARELY_PROT); /* to keep properly nested */
     }
+#ifdef UNIX
+    if (dcontext != NULL) {
+        /* One thread decides how the process ends.  If an exit_group or fatal signal
+         * got there first, the app was already exiting and its end stands: natively
+         * this thread would have died before reaching what made the client exit.
+         * (A status above 0xff carries a signal in its 2nd byte: i#1319.)
+         */
+        if (exit_code > 0xff)
+            os_end_process_first(dcontext, (exit_code & 0xff00) >> 8, 0);
+        else
+            os_end_process_first(dcontext, 0, exit_code);
+    }
+#endif
+    /* The exit takes thread_initexit_lock, which a flush holds while it waits for
+     * every couldbelinking thread to unlink: a client event called from d_r_dispatch
+     * (a signal there, for one) is couldbelinking, and would wait for the flush
+     * that waits for it.
+     */
+    if (dcontext != NULL && is_couldbelinking(dcontext))
+        enter_nolinking(dcontext, NULL, false);
     os_terminate_with_code(dcontext, /* dcontext is required */
                            TERMINATE_CLEANUP | TERMINATE_PROCESS, exit_code);
     CLIENT_ASSERT(false, "shouldn't get here");
