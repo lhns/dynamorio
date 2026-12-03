@@ -765,13 +765,13 @@ utils_init(void)
  * (vfork_child_lock_note()).
  */
 #ifdef LINUX
-#    define VFORK_LOCK_NOTE(delta)              \
+#    define VFORK_LOCK_NOTE(delta, addr)        \
         do {                                    \
             if (vfork_children_watched != 0)    \
-                vfork_child_lock_note(delta);   \
+                vfork_child_lock_note(delta, (void *)(addr), __builtin_return_address(0)); \
         } while (0)
 #else
-#    define VFORK_LOCK_NOTE(delta) /* nothing */
+#    define VFORK_LOCK_NOTE(delta, addr) /* nothing */
 #endif
 
 /* NOTE since used by spinmutex_lock_no_yield, can make no system calls before
@@ -781,12 +781,12 @@ spinmutex_trylock(spin_mutex_t *spin_lock)
 {
     mutex_t *lock = &spin_lock->lock;
     int mutexval;
-    VFORK_LOCK_NOTE(1);
+    VFORK_LOCK_NOTE(1, lock);
     mutexval = atomic_swap(&lock->lock_requests, LOCK_SET_STATE);
     ASSERT(mutexval == LOCK_FREE_STATE || mutexval == LOCK_SET_STATE);
     DEADLOCK_AVOIDANCE_LOCK(lock, mutexval == LOCK_FREE_STATE, LOCK_OWNABLE);
     if (mutexval != LOCK_FREE_STATE)
-        VFORK_LOCK_NOTE(-1);
+        VFORK_LOCK_NOTE(-1, lock);
     return (mutexval == LOCK_FREE_STATE);
 }
 
@@ -829,7 +829,7 @@ spinmutex_unlock(spin_mutex_t *spin_lock)
     ASSERT(lock->lock_requests == LOCK_SET_STATE);
     DEADLOCK_AVOIDANCE_UNLOCK(lock, LOCK_OWNABLE);
     lock->lock_requests = LOCK_FREE_STATE;
-    VFORK_LOCK_NOTE(-1);
+    VFORK_LOCK_NOTE(-1, lock);
     /* NOTE - check_wait_at_safe_spot requires that no system calls be made
      * after we release the lock */
     return;
@@ -866,7 +866,7 @@ d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
 #ifdef DEADLOCK_AVOIDANCE
     bool ownable = mutex_ownable(lock);
 #endif
-    VFORK_LOCK_NOTE(1);
+    VFORK_LOCK_NOTE(1, lock);
 
     /* we may want to first spin the lock for a while if we are on a multiprocessor
      * machine
@@ -929,10 +929,10 @@ bool
 d_r_mutex_trylock(mutex_t *lock)
 {
     bool acquired;
-    VFORK_LOCK_NOTE(1);
+    VFORK_LOCK_NOTE(1, lock);
     acquired = mutex_trylock_uncounted(lock);
     if (!acquired)
-        VFORK_LOCK_NOTE(-1);
+        VFORK_LOCK_NOTE(-1, lock);
     return acquired;
 }
 
@@ -971,7 +971,7 @@ d_r_mutex_unlock(mutex_t *lock)
        we need to notify another waiting thread */
     if (!d_r_atomic_dec_and_test(&lock->lock_requests))
         mutex_notify_released_lock(lock);
-    VFORK_LOCK_NOTE(-1);
+    VFORK_LOCK_NOTE(-1, lock);
 }
 
 /* The caller stops owning a lock it holds, which stays held until another thread
@@ -1165,7 +1165,7 @@ self_owns_recursive_lock(recursive_lock_t *lock)
 void
 d_r_read_lock(read_write_lock_t *rw)
 {
-    VFORK_LOCK_NOTE(1);
+    VFORK_LOCK_NOTE(1, rw);
     /* wait for writer here if lock is held
      * XXX: generalize DEADLOCK_AVOIDANCE to both detect
      * order violations and gather contention stats for
@@ -1346,7 +1346,7 @@ d_r_read_unlock(read_write_lock_t *rw)
     if (INTERNAL_OPTION(spin_yield_rwlock)) {
         ATOMIC_DEC(int, rw->num_readers);
         DEADLOCK_AVOIDANCE_UNLOCK(&rw->lock, LOCK_NOT_OWNABLE);
-        VFORK_LOCK_NOTE(-1);
+        VFORK_LOCK_NOTE(-1, rw);
         return;
     }
 
@@ -1380,7 +1380,7 @@ d_r_read_unlock(read_write_lock_t *rw)
     }
 
     DEADLOCK_AVOIDANCE_UNLOCK(&rw->lock, LOCK_NOT_OWNABLE);
-    VFORK_LOCK_NOTE(-1);
+    VFORK_LOCK_NOTE(-1, rw);
 }
 
 void
@@ -1394,7 +1394,7 @@ d_r_write_unlock(read_write_lock_t *rw)
         d_r_mutex_unlock(&rw->lock);
         return;
     }
-    VFORK_LOCK_NOTE(1);
+    VFORK_LOCK_NOTE(1, rw);
     /* we need to signal all waiting readers (if any) that they can now go
        ahead.  No writer should be allowed to lock until all currently
        waiting readers are unblocked.
@@ -1409,7 +1409,7 @@ d_r_write_unlock(read_write_lock_t *rw)
         /* after we've released the write lock, pending readers will no longer wait */
         rwlock_notify_readers(rw);
     }
-    VFORK_LOCK_NOTE(-1);
+    VFORK_LOCK_NOTE(-1, rw);
 }
 
 bool

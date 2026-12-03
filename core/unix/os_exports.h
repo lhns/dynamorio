@@ -595,7 +595,7 @@ extern volatile int vfork_children_watched;
 bool
 os_group_ending(void);
 void
-vfork_child_lock_note(int delta);
+vfork_child_lock_note(int delta, void *addr, void *ret);
 void
 vfork_child_exiting(void);
 void

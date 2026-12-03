@@ -3159,15 +3159,34 @@ vfork_child_stopped(int i)
  * forbid one.  A child about to be SIGKILLed takes no lock while it holds none: it
  * waits for its death instead, so that it dies holding nothing.
  */
+/* diag: per slot, the locks taken and not yet released, with their callers. */
+#    define LEDGER_N 16
+typedef struct { void *addr, *ret; } ledger_ent_t;
+DECLARE_NEVERPROT_VAR(static ledger_ent_t vfork_ledger[VFORK_WATCH_SLOTS][LEDGER_N], { { { 0 } } });
+DECLARE_NEVERPROT_VAR(static int vfork_ledger_n[VFORK_WATCH_SLOTS], { 0 });
+
 void
-vfork_child_lock_note(int delta)
+vfork_child_lock_note(int delta, void *addr, void *ret)
 {
     int i = vfork_watch_slot_of_sp();
     if (i < 0)
         return;
     if (delta < 0) {
+        for (int k = vfork_ledger_n[i] - 1; k >= 0; k--) {
+            if (vfork_ledger[i][k].addr == addr) {
+                for (int m = k; m < vfork_ledger_n[i] - 1; m++)
+                    vfork_ledger[i][m] = vfork_ledger[i][m + 1];
+                vfork_ledger_n[i]--;
+                break;
+            }
+        }
         vfork_watch[i].held += delta;
         return;
+    }
+    if (vfork_ledger_n[i] < LEDGER_N) {
+        vfork_ledger[i][vfork_ledger_n[i]].addr = addr;
+        vfork_ledger[i][vfork_ledger_n[i]].ret = ret;
+        vfork_ledger_n[i]++;
     }
     while (true) {
         /* A full barrier between raising held and reading stop, paired with
@@ -3214,6 +3233,12 @@ vfork_child_kill_gate(thread_id_t target)
                (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
                query_time_millis() < deadline)
             os_thread_yield();
+        if (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
+            (vfork_watch[i].held > 0 || vfork_watch[i].exiting)) {
+            print_file(STDERR, "@@G gate timed out: tid=%d held=%d exiting=%d n=%d\n",
+                       (int)target, vfork_watch[i].held, vfork_watch[i].exiting,
+                       vfork_ledger_n[i]);
+        }
         return;
     }
 }
@@ -3259,6 +3284,7 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_watch[i].tid = 0;
             vfork_watch[i].stop = 0;
             vfork_watch[i].parked = 0;
+            vfork_ledger_n[i] = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -7545,7 +7571,10 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
         ATOMIC_DEC(int, vfork_unwatched);
     }
     if (ostd->vfork_child_watch > 0) {
-        int held = vfork_watch_end(ostd->vfork_child_watch - 1);
+        int slot = ostd->vfork_child_watch - 1;
+        int stopped = vfork_watch[slot].stop, parked = vfork_watch[slot].parked;
+        int n = vfork_ledger_n[slot];
+        int held = vfork_watch_end(slot);
         ostd->vfork_child_watch = 0;
         /* Beyond the lock taken for it: whatever it held stays held, maybe half
          * updated.  Nothing can be run safely, DR's exit included.
@@ -7555,6 +7584,12 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        "<vfork child " PIDFMT " was killed holding a DynamoRIO lock: "
                        "ending the process>\n",
                        (process_id_t)child);
+            print_file(STDERR, "@@K held=%d init=%d stop=%d parked=%d n=%d dr=%p\n", held,
+                       init, stopped, parked, n, get_dynamorio_dll_start());
+            for (int k = 0; k < n && k < LEDGER_N; k++) {
+                print_file(STDERR, "@@L lock=%p ret=%p\n", vfork_ledger[slot][k].addr,
+                           vfork_ledger[slot][k].ret);
+            }
             dynamorio_syscall(SYS_exit_group, 1, VFORK_CHILD_KILLED_EXIT);
         }
     }
