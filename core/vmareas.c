@@ -589,8 +589,7 @@ vmp_report(fragment_t *e, const char *where, int k)
     uint t = (uint)d_r_get_thread_id() & 0xffff;
     print_file(STDERR,
                "VMPDIAG nl_since_emit %d stage %d; abort by tid %d caller " PFX
-               " tgt_couldbelinking %d seq %d
-",
+               " tgt_couldbelinking %d seq %d\n",
                (int)(vmp_nl[t] - vmp_emit_nl[t]), (int)vmp_emit_stage[t],
                (int)vmp_ab_by[t], vmp_ab_caller[t], (int)vmp_ab_cbl[t], (int)vmp_ab_seq[t]);
     print_file(STDERR,
