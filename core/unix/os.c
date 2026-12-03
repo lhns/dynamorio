@@ -3128,6 +3128,13 @@ DECLARE_NEVERPROT_VAR(static volatile int vfork_unwatched, 0);
 #    define VFORK_KILL_WAIT_MS 1000
 /* Pauses a vfork child stopped for its SIGKILL waits for it before it goes on anyway. */
 #    define VFORK_STOP_SPINS (1 << 28)
+/* diag v3: parks, unparks by running out of spins (and the spins), the stop and held the
+ * last acquire saw, and how many acquires went on with stop set. */
+DECLARE_NEVERPROT_VAR(static int vfork_parks[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_unpark_timeouts[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_last_stop[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_last_held[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_went_on_stopped[VFORK_WATCH_SLOTS], { 0 });
 
 static int
 vfork_watch_slot_of_sp(void)
@@ -3177,13 +3184,6 @@ DECLARE_NEVERPROT_VAR(static int vfork_gate_calls[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_unmatched[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_min_held[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static void *vfork_unmatched_addr[VFORK_WATCH_SLOTS], { 0 });
-/* diag v3: parks, unparks by running out of spins (and the spins), the stop and held the
- * last acquire saw, and how many acquires went on with stop set. */
-DECLARE_NEVERPROT_VAR(static int vfork_parks[VFORK_WATCH_SLOTS], { 0 });
-DECLARE_NEVERPROT_VAR(static int vfork_unpark_timeouts[VFORK_WATCH_SLOTS], { 0 });
-DECLARE_NEVERPROT_VAR(static int vfork_last_stop[VFORK_WATCH_SLOTS], { 0 });
-DECLARE_NEVERPROT_VAR(static int vfork_last_held[VFORK_WATCH_SLOTS], { 0 });
-DECLARE_NEVERPROT_VAR(static int vfork_went_on_stopped[VFORK_WATCH_SLOTS], { 0 });
 
 void
 vfork_child_lock_note(int delta, void *addr, void *ret)
