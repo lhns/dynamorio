@@ -6798,6 +6798,7 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     MCXT_SYSNUM_REG(mc) = dcontext->sys_num;
     dcontext->asynch_target = pc;
     ostd->syscall_restarting = true;
+    signal_forget_syscall_restart(dcontext);
     return true;
 }
 #endif
