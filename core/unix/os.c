@@ -3135,6 +3135,31 @@ DECLARE_NEVERPROT_VAR(static int vfork_unpark_timeouts[VFORK_WATCH_SLOTS], { 0 }
 DECLARE_NEVERPROT_VAR(static int vfork_last_stop[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_last_held[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_went_on_stopped[VFORK_WATCH_SLOTS], { 0 });
+/* diag v4: the child's notes in order, with the TSC, and the gate's xchg and read. */
+#    define EVLOG_N 32
+typedef struct { uint64 tsc; void *addr; short op, held, stop, pad; } evlog_t;
+DECLARE_NEVERPROT_VAR(static evlog_t vfork_evlog[VFORK_WATCH_SLOTS][EVLOG_N], { { { 0 } } });
+DECLARE_NEVERPROT_VAR(static int vfork_evlog_n[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static uint64 vfork_gate_xchg_tsc[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static uint64 vfork_gate_read_tsc[VFORK_WATCH_SLOTS], { 0 });
+static inline uint64
+evlog_tsc(void)
+{
+    uint lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64)hi << 32) | lo;
+}
+static inline void
+evlog_add(int i, int op, void *addr, int held, int stop)
+{
+    evlog_t *e = &vfork_evlog[i][vfork_evlog_n[i] % EVLOG_N];
+    e->tsc = evlog_tsc();
+    e->addr = addr;
+    e->op = (short)op;
+    e->held = (short)held;
+    e->stop = (short)stop;
+    vfork_evlog_n[i]++;
+}
 
 static int
 vfork_watch_slot_of_sp(void)
@@ -3156,6 +3181,7 @@ vfork_child_stopped(int i)
 {
     vfork_watch[i].parked = 1;
     vfork_parks[i]++;
+    evlog_add(i, 9, NULL, vfork_watch[i].held, vfork_watch[i].stop);
     int spin;
     for (spin = 0; spin < VFORK_STOP_SPINS && vfork_watch[i].stop; spin++)
         SPINLOCK_PAUSE();
@@ -3207,6 +3233,7 @@ vfork_child_lock_note(int delta, void *addr, void *ret)
             vfork_unmatched_addr[i] = addr;
         }
         vfork_watch[i].held += delta;
+        evlog_add(i, -1, addr, vfork_watch[i].held, vfork_watch[i].stop);
         if (vfork_watch[i].held < vfork_min_held[i])
             vfork_min_held[i] = vfork_watch[i].held;
         return;
@@ -3224,6 +3251,7 @@ vfork_child_lock_note(int delta, void *addr, void *ret)
         int st = vfork_watch[i].stop, hd = vfork_watch[i].held;
         vfork_last_stop[i] = st;
         vfork_last_held[i] = hd;
+        evlog_add(i, 1, addr, hd, st);
         if (st && hd > delta)
             vfork_went_on_stopped[i]++;
         if (!st || hd > delta)
@@ -3266,11 +3294,13 @@ vfork_child_kill_gate(thread_id_t target)
          * with the child's.
          */
         atomic_exchange_int(&vfork_watch[i].stop, 1);
+        vfork_gate_xchg_tsc[i] = evlog_tsc();
         while (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
                (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
                query_time_millis() < deadline)
             os_thread_yield();
         vfork_gate_calls[i]++;
+        vfork_gate_read_tsc[i] = evlog_tsc();
         vfork_gate_held[i] = vfork_watch[i].held;
         vfork_gate_ms[i] = (int)(query_time_millis() + VFORK_KILL_WAIT_MS - deadline);
         vfork_gate_exit[i] = vfork_watch[i].dstack != top ? 4
@@ -3335,6 +3365,8 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_unmatched_addr[i] = NULL;
             vfork_parks[i] = vfork_unpark_timeouts[i] = vfork_went_on_stopped[i] = 0;
             vfork_last_stop[i] = vfork_last_held[i] = 0;
+            vfork_evlog_n[i] = 0;
+            vfork_gate_xchg_tsc[i] = vfork_gate_read_tsc[i] = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -7651,6 +7683,18 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        "@@P parks=%d unpark_timeouts=%d last_stop=%d last_held=%d "
                        "went_on_stopped=%d slot=%d\n",
                        parks, unparks, lstop, lheld, wos, slot);
+            {
+                int en = vfork_evlog_n[slot];
+                uint64 x = vfork_gate_xchg_tsc[slot];
+                print_file(STDERR, "@@V events=%d gate_read-xchg=%d\n", en,
+                           (int)(vfork_gate_read_tsc[slot] - x));
+                for (int k = en > EVLOG_N ? en - EVLOG_N : 0; k < en; k++) {
+                    evlog_t *e = &vfork_evlog[slot][k % EVLOG_N];
+                    print_file(STDERR, "@@V %d op=%d held=%d stop=%d lock=%p dt=%d\n", k,
+                               e->op, e->held, e->stop, e->addr,
+                               x == 0 ? 0 : (int)((int64)(e->tsc - x)));
+                }
+            }
             for (int k = 0; k < n && k < LEDGER_N; k++) {
                 print_file(STDERR, "@@L lock=%p ret=%p\n", vfork_ledger[slot][k].addr,
                            vfork_ledger[slot][k].ret);
