@@ -77,6 +77,10 @@ get_last_fragment_body_instr_pc(dcontext_t *dcontext, fragment_t *f)
 {
     cache_pc body_last_inst_pc;
     linkstub_t *l;
+    extern volatile uint vmp_nl[], vmp_emit_nl[], vmp_emit_stage[];
+    uint vmp_t = (uint)d_r_get_thread_id() & 0xffff;
+    vmp_emit_nl[vmp_t] = vmp_nl[vmp_t];
+    vmp_emit_stage[vmp_t] = 1;
 
     /* Assumption : the last exit stub exit cti is the last instruction in the
      * body.  PR 215217 enforces this for clients as well. */
@@ -763,7 +767,9 @@ emit_fragment_common(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist, uint 
     mangle_finalize(dcontext, ilist, f);
 
     /* add fragment to vm area lists */
+    vmp_emit_stage[vmp_t] = 2;
     vm_area_add_fragment(dcontext, f, vmlist);
+    vmp_emit_stage[vmp_t] = 0;
 
     /* store translation info, if requested */
     if (TESTANY(FRAG_HAS_TRANSLATION_INFO, f->flags)) {

@@ -575,10 +575,24 @@ typedef struct _multi_entry_t {
  */
 #define VMP_MAGIC 0xdeadf1a6u
 static volatile uint vmp_seq;
+volatile uint vmp_seq_pub; /* LAB ONLY: vmp_seq read from monitor.c */
+/* LAB ONLY: per thread (tid & 0xffff): nolinking entries, the count when the last emit
+ * began, and who last aborted this thread's trace from another thread.
+ */
+volatile uint vmp_nl[0x10000], vmp_emit_nl[0x10000], vmp_emit_stage[0x10000];
+volatile uint vmp_ab_by[0x10000], vmp_ab_cbl[0x10000], vmp_ab_seq[0x10000];
+void *volatile vmp_ab_caller[0x10000];
 static void
 vmp_report(fragment_t *e, const char *where, int k)
 {
     multi_entry_t *m = (multi_entry_t *)e;
+    uint t = (uint)d_r_get_thread_id() & 0xffff;
+    print_file(STDERR,
+               "VMPDIAG nl_since_emit %d stage %d; abort by tid %d caller " PFX
+               " tgt_couldbelinking %d seq %d
+",
+               (int)(vmp_nl[t] - vmp_emit_nl[t]), (int)vmp_emit_stage[t],
+               (int)vmp_ab_by[t], vmp_ab_caller[t], (int)vmp_ab_cbl[t], (int)vmp_ab_seq[t]);
     print_file(STDERR,
                "VMPOISON %s.%d: entry " PFX " freed by tid %d seq %d from " PFX " / " PFX
                "; now tid %d seq %d\n",
@@ -9046,6 +9060,7 @@ remove_fraglist_entry_ex(dcontext_t *dcontext, fragment_t *entry, vm_area_t *are
         m->pc = (app_pc)who;
         m->prev_vmarea = (fragment_t *)(ptr_uint_t)d_r_get_thread_id();
         m->also_vmarea = (fragment_t *)(ptr_uint_t)__sync_add_and_fetch(&vmp_seq, 1);
+        vmp_seq_pub = vmp_seq;
     vmp_free:
         nonpersistent_heap_free(vmp_dc, entry,
                                 sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));

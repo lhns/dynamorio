@@ -5741,6 +5741,10 @@ enter_nolinking(dcontext_t *dcontext, fragment_t *was_I_flushed, bool cache_tran
      */
     d_r_mutex_lock(&pt->linking_lock);
     ASSERT(pt->could_be_linking);
+    {
+        extern volatile uint vmp_nl[];
+        vmp_nl[(uint)d_r_get_thread_id() & 0xffff]++;
+    }
 
     wait_for_flusher_linking(dcontext);
     not_flushed = not_flushed && check_flush_queue(dcontext, was_I_flushed);

@@ -2372,6 +2372,16 @@ trace_abort(dcontext_t *dcontext)
 
     if (md->trace_tag == NULL && md->last_copy == NULL)
         return; /* NOT in trace selection mode */
+    if (foreign && md->trace_vmlist != NULL) {
+        extern volatile uint vmp_ab_by[], vmp_ab_cbl[], vmp_ab_seq[];
+        extern void *volatile vmp_ab_caller[];
+        extern volatile uint vmp_seq_pub;
+        uint t = (uint)dcontext->owning_thread & 0xffff;
+        vmp_ab_by[t] = (uint)d_r_get_thread_id();
+        vmp_ab_caller[t] = __builtin_return_address(0);
+        vmp_ab_cbl[t] = is_couldbelinking(dcontext);
+        vmp_ab_seq[t] = vmp_seq_pub;
+    }
 
     /* we're changing linking state -- and we're often called from
      * non-could-be-linking locations, so we synch w/ flusher here.
