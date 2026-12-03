@@ -217,6 +217,9 @@ typedef struct _os_thread_data_t {
     /* The child's dstack, and its vfork_watch slot plus 1 (0: none) while it runs. */
     byte *vfork_child_dstack;
     int vfork_child_watch;
+    /* 1 while its child runs unwatched, every vfork_watch slot taken (vfork_unwatched).
+     */
+    int vfork_child_unwatched;
 
     /* A blocking syscall our signal handler ended with EINTR, to restart if the app
      * gets no signal for it (os_restart_interrupted_syscall()).
