@@ -4268,7 +4268,7 @@ hp_report(heap_pc p, const char *what)
                "HPOISON %s: block " PFX " words " PFX " " PFX " " PFX " " PFX " " PFX
                "; now tid %d\n",
                what, p, w[0], w[1], w[2], w[3], w[4], d_r_get_thread_id());
-    *(volatile int *)0x9 = 0;
+    __builtin_trap();
 }
 static void
 hp_check_pop(heap_pc p, size_t alloc_size)

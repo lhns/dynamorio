@@ -584,7 +584,7 @@ vmp_report(fragment_t *e, const char *where, int k)
                "; now tid %d seq %d\n",
                where, k, e, (int)(ptr_uint_t)m->prev_vmarea, (int)(ptr_uint_t)m->also_vmarea,
                m->next_vmarea, m->pc, d_r_get_thread_id(), vmp_seq);
-    *(volatile int *)0x9 = 0;
+    __builtin_trap();
 }
 #define VMP_CHK(e, where, k)                                                            do {                                                                                    fragment_t *vmp_e_ = (fragment_t *)(e);                                             if (vmp_e_ != NULL && DYNAMO_OPTION(lab_poison) == 1 &&                                 vmp_e_->flags == VMP_MAGIC)                                       vmp_report(vmp_e_, where, k);                                               } while (0)
 
