@@ -5450,6 +5450,15 @@ fragment_thread_owes_pending(dcontext_t *dcontext, uint flushtime_deleted, bool 
     per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
     if (pt->flushtime_last_update >= flushtime_deleted)
         return false;
+    if (!listed && pt->flushes_hidden && flushtime_deleted > pt->flushtime_hidden) {
+        /* Lab only: a decrement the old rule made. */
+        static int diag_n;
+        if (diag_n++ < 40) {
+            print_file(STDERR, "@@X tid %d for %d skipped pending at %u, hidden at %u\n",
+                       d_r_get_thread_id(), dcontext->owning_thread, flushtime_deleted,
+                       pt->flushtime_hidden);
+        }
+    }
     return listed || !pt->flushes_hidden || flushtime_deleted <= pt->flushtime_hidden;
 }
 
