@@ -3164,6 +3164,15 @@ vfork_child_stopped(int i)
 typedef struct { void *addr, *ret; } ledger_ent_t;
 DECLARE_NEVERPROT_VAR(static ledger_ent_t vfork_ledger[VFORK_WATCH_SLOTS][LEDGER_N], { { { 0 } } });
 DECLARE_NEVERPROT_VAR(static int vfork_ledger_n[VFORK_WATCH_SLOTS], { 0 });
+/* diag: how the gate left (1 parked, 2 held 0, 3 deadline, 4 slot gone, 5 tid wait ran out),
+ * held and exiting as it left, ms waited; releases with no ledger entry; lowest held. */
+DECLARE_NEVERPROT_VAR(static int vfork_gate_exit[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_gate_held[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_gate_ms[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_gate_calls[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_unmatched[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_min_held[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static void *vfork_unmatched_addr[VFORK_WATCH_SLOTS], { 0 });
 
 void
 vfork_child_lock_note(int delta, void *addr, void *ret)
@@ -3172,15 +3181,23 @@ vfork_child_lock_note(int delta, void *addr, void *ret)
     if (i < 0)
         return;
     if (delta < 0) {
+        bool found = false;
         for (int k = vfork_ledger_n[i] - 1; k >= 0; k--) {
             if (vfork_ledger[i][k].addr == addr) {
                 for (int m = k; m < vfork_ledger_n[i] - 1; m++)
                     vfork_ledger[i][m] = vfork_ledger[i][m + 1];
                 vfork_ledger_n[i]--;
+                found = true;
                 break;
             }
         }
+        if (!found) {
+            vfork_unmatched[i]++;
+            vfork_unmatched_addr[i] = addr;
+        }
         vfork_watch[i].held += delta;
+        if (vfork_watch[i].held < vfork_min_held[i])
+            vfork_min_held[i] = vfork_watch[i].held;
         return;
     }
     if (vfork_ledger_n[i] < LEDGER_N) {
@@ -3223,6 +3240,10 @@ vfork_child_kill_gate(thread_id_t target)
         while (vfork_watch[i].tid == 0 && vfork_watch[i].dstack == top &&
                query_time_millis() < deadline)
             os_thread_yield();
+        if (vfork_watch[i].tid == 0 && vfork_watch[i].dstack == top) {
+            vfork_gate_exit[i] = 5;
+            vfork_gate_calls[i]++;
+        }
         if (vfork_watch[i].tid != (int)target || vfork_watch[i].dstack != top)
             continue;
         /* A full barrier between setting stop and reading held and exiting, paired
@@ -3233,6 +3254,13 @@ vfork_child_kill_gate(thread_id_t target)
                (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
                query_time_millis() < deadline)
             os_thread_yield();
+        vfork_gate_calls[i]++;
+        vfork_gate_held[i] = vfork_watch[i].held;
+        vfork_gate_ms[i] = (int)(query_time_millis() + VFORK_KILL_WAIT_MS - deadline);
+        vfork_gate_exit[i] = vfork_watch[i].dstack != top ? 4
+            : vfork_watch[i].parked                       ? 1
+            : !(vfork_watch[i].held > 0 || vfork_watch[i].exiting) ? 2
+                                                          : 3;
         if (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
             (vfork_watch[i].held > 0 || vfork_watch[i].exiting)) {
             print_file(STDERR, "@@G gate timed out: tid=%d held=%d exiting=%d n=%d\n",
@@ -3285,6 +3313,10 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_watch[i].stop = 0;
             vfork_watch[i].parked = 0;
             vfork_ledger_n[i] = 0;
+            vfork_gate_exit[i] = vfork_gate_held[i] = vfork_gate_ms[i] = 0;
+            vfork_gate_calls[i] = vfork_unmatched[i] = 0;
+            vfork_min_held[i] = held;
+            vfork_unmatched_addr[i] = NULL;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -7574,6 +7606,10 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
         int slot = ostd->vfork_child_watch - 1;
         int stopped = vfork_watch[slot].stop, parked = vfork_watch[slot].parked;
         int n = vfork_ledger_n[slot];
+        int gexit = vfork_gate_exit[slot], gheld = vfork_gate_held[slot];
+        int gms = vfork_gate_ms[slot], gcalls = vfork_gate_calls[slot];
+        int unm = vfork_unmatched[slot], minh = vfork_min_held[slot];
+        void *unma = vfork_unmatched_addr[slot];
         int held = vfork_watch_end(slot);
         ostd->vfork_child_watch = 0;
         /* Beyond the lock taken for it: whatever it held stays held, maybe half
@@ -7586,6 +7622,11 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        (process_id_t)child);
             print_file(STDERR, "@@K held=%d init=%d stop=%d parked=%d n=%d dr=%p\n", held,
                        init, stopped, parked, n, get_dynamorio_dll_start());
+            print_file(STDERR,
+                       "@@E gate exit=%d held=%d ms=%d calls=%d unmatched=%d at %p "
+                       "min_held=%d
+",
+                       gexit, gheld, gms, gcalls, unm, unma, minh);
             for (int k = 0; k < n && k < LEDGER_N; k++) {
                 print_file(STDERR, "@@L lock=%p ret=%p\n", vfork_ledger[slot][k].addr,
                            vfork_ledger[slot][k].ret);
