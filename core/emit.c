@@ -77,10 +77,6 @@ get_last_fragment_body_instr_pc(dcontext_t *dcontext, fragment_t *f)
 {
     cache_pc body_last_inst_pc;
     linkstub_t *l;
-    extern volatile uint vmp_nl[], vmp_emit_nl[], vmp_emit_stage[];
-    uint vmp_t = (uint)d_r_get_thread_id() & 0xffff;
-    vmp_emit_nl[vmp_t] = vmp_nl[vmp_t];
-    vmp_emit_stage[vmp_t] = 1;
 
     /* Assumption : the last exit stub exit cti is the last instruction in the
      * body.  PR 215217 enforces this for clients as well. */
@@ -388,6 +384,8 @@ emit_fragment_common(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist, uint 
     cache_pc pc = 0;
     app_pc target;
     linkstub_t *l;
+    extern volatile uint vmp_nl[], vmp_emit_nl[], vmp_emit_stage[];
+    uint vmp_t = (uint)d_r_get_thread_id() & 0xffff;
     uint len;
     uint offset = 0;
     uint copy_sz = 0;
@@ -421,6 +419,8 @@ emit_fragment_common(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist, uint 
      * -- if not padding jmps sets offsets as well
      */
     ASSERT(instrlist_first(ilist) != NULL);
+    vmp_emit_nl[vmp_t] = vmp_nl[vmp_t];
+    vmp_emit_stage[vmp_t] = 1;
     isa_mode = instr_get_isa_mode(instrlist_first(ilist));
 #ifdef ARM
     /* XXX i#1734: reset encdoe state to avoid any stale encode state
