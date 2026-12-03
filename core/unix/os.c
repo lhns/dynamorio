@@ -3148,8 +3148,12 @@ static void
 vfork_child_stopped(int i)
 {
     vfork_watch[i].parked = 1;
-    for (int spin = 0; spin < VFORK_STOP_SPINS && vfork_watch[i].stop; spin++)
+    vfork_parks[i]++;
+    int spin;
+    for (spin = 0; spin < VFORK_STOP_SPINS && vfork_watch[i].stop; spin++)
         SPINLOCK_PAUSE();
+    if (spin >= VFORK_STOP_SPINS)
+        vfork_unpark_timeouts[i]++;
     /* Not killed after all (the sender failed or died): go on. */
     vfork_watch[i].stop = 0;
     vfork_watch[i].parked = 0;
@@ -3173,6 +3177,13 @@ DECLARE_NEVERPROT_VAR(static int vfork_gate_calls[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_unmatched[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static int vfork_min_held[VFORK_WATCH_SLOTS], { 0 });
 DECLARE_NEVERPROT_VAR(static void *vfork_unmatched_addr[VFORK_WATCH_SLOTS], { 0 });
+/* diag v3: parks, unparks by running out of spins (and the spins), the stop and held the
+ * last acquire saw, and how many acquires went on with stop set. */
+DECLARE_NEVERPROT_VAR(static int vfork_parks[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_unpark_timeouts[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_last_stop[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_last_held[VFORK_WATCH_SLOTS], { 0 });
+DECLARE_NEVERPROT_VAR(static int vfork_went_on_stopped[VFORK_WATCH_SLOTS], { 0 });
 
 void
 vfork_child_lock_note(int delta, void *addr, void *ret)
@@ -3210,7 +3221,12 @@ vfork_child_lock_note(int delta, void *addr, void *ret)
          * vfork_child_kill_gate()'s between setting stop and reading held.
          */
         ATOMIC_ADD(int, vfork_watch[i].held, delta);
-        if (!vfork_watch[i].stop || vfork_watch[i].held > delta)
+        int st = vfork_watch[i].stop, hd = vfork_watch[i].held;
+        vfork_last_stop[i] = st;
+        vfork_last_held[i] = hd;
+        if (st && hd > delta)
+            vfork_went_on_stopped[i]++;
+        if (!st || hd > delta)
             return;
         ATOMIC_ADD(int, vfork_watch[i].held, -delta);
         vfork_child_stopped(i);
@@ -3317,6 +3333,8 @@ vfork_watch_begin(byte *dstack, int held)
             vfork_gate_calls[i] = vfork_unmatched[i] = 0;
             vfork_min_held[i] = held;
             vfork_unmatched_addr[i] = NULL;
+            vfork_parks[i] = vfork_unpark_timeouts[i] = vfork_went_on_stopped[i] = 0;
+            vfork_last_stop[i] = vfork_last_held[i] = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -7610,6 +7628,9 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
         int gms = vfork_gate_ms[slot], gcalls = vfork_gate_calls[slot];
         int unm = vfork_unmatched[slot], minh = vfork_min_held[slot];
         void *unma = vfork_unmatched_addr[slot];
+        int parks = vfork_parks[slot], unparks = vfork_unpark_timeouts[slot];
+        int lstop = vfork_last_stop[slot], lheld = vfork_last_held[slot];
+        int wos = vfork_went_on_stopped[slot];
         int held = vfork_watch_end(slot);
         ostd->vfork_child_watch = 0;
         /* Beyond the lock taken for it: whatever it held stays held, maybe half
@@ -7626,6 +7647,10 @@ cleanup_after_vfork_child_death(dcontext_t *dcontext, ptr_int_t child)
                        "@@E gate exit=%d held=%d ms=%d calls=%d unmatched=%d at %p "
                        "min_held=%d\n",
                        gexit, gheld, gms, gcalls, unm, unma, minh);
+            print_file(STDERR,
+                       "@@P parks=%d unpark_timeouts=%d last_stop=%d last_held=%d "
+                       "went_on_stopped=%d slot=%d\n",
+                       parks, unparks, lstop, lheld, wos, slot);
             for (int k = 0; k < n && k < LEDGER_N; k++) {
                 print_file(STDERR, "@@L lock=%p ret=%p\n", vfork_ledger[slot][k].addr,
                            vfork_ledger[slot][k].ret);
