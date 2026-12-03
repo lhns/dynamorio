@@ -244,6 +244,10 @@ typedef struct _os_thread_data_t {
 #ifdef X86
     void *app_thread_areas;              /* data structure for app's thread area info */
     struct _os_local_state_t *clone_tls; /* i#2089: a copy for children to inherit */
+    struct _os_local_state_t *diag_tls;  /* lab-only: clone_tls as the clone began */
+    priv_mcontext_t *diag_mc;            /* lab-only: the app state as a vfork began */
+    byte *diag_stack;                    /* lab-only: the app stack above xsp then */
+    size_t diag_stack_len;
 #endif
 } os_thread_data_t;
 

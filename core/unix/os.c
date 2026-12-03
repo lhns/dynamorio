@@ -3001,6 +3001,11 @@ os_swap_dr_tls(dcontext_t *dcontext, bool to_app)
         memcpy(ostd->clone_tls, cur_tls, sizeof(*ostd->clone_tls));
         cur_tls->magic = TLS_MAGIC_VALID;
         ostd->clone_tls->self = ostd->clone_tls;
+        if (ostd->diag_tls == NULL) {
+            ostd->diag_tls = (os_local_state_t *)HEAP_TYPE_ALLOC(
+                dcontext, os_local_state_t, ACCT_THREAD_MGT, UNPROTECTED);
+        }
+        memcpy(ostd->diag_tls, ostd->clone_tls, sizeof(*ostd->diag_tls));
         os_set_dr_tls_base(dcontext, NULL, (byte *)ostd->clone_tls);
     } else {
         /* i#2089: restore the parent's DR TLS */
@@ -3012,6 +3017,17 @@ os_swap_dr_tls(dcontext_t *dcontext, bool to_app)
             ASSERT(get_segment_base(SEG_TLS) == (byte *)ostd->clone_tls);
             /* We assume there's no need to copy the scratch slots back */
             os_set_dr_tls_base(dcontext, real_tls, (byte *)real_tls);
+            /* lab-only: which words of the copy changed while we were in the clone. */
+            os_thread_data_t *ostd_d = (os_thread_data_t *)dcontext->os_field;
+            if (ostd_d->diag_tls != NULL) {
+                reg_t *a = (reg_t *)ostd_d->diag_tls, *b = (reg_t *)ostd_d->clone_tls;
+                for (uint i = 0; i < sizeof(os_local_state_t) / sizeof(reg_t); i++) {
+                    if (a[i] != b[i]) {
+                        print_file(STDERR, "@@T tid %d off %#x was " PFX " now " PFX "\n",
+                                   get_sys_thread_id(), i * (uint)sizeof(reg_t), a[i], b[i]);
+                    }
+                }
+            }
         }
     }
 #elif defined(AARCHXX)
@@ -8164,6 +8180,9 @@ os_switch_seg_to_context(dcontext_t *dcontext, reg_id_t seg, bool to_app)
 }
 
 #ifdef LINUX
+static void
+diag_vfork_pre(dcontext_t *dcontext);
+
 static bool
 handle_clone_pre(dcontext_t *dcontext)
 {
@@ -8262,6 +8281,8 @@ handle_clone_pre(dcontext_t *dcontext)
             sys_param(dcontext, 3), sys_param(dcontext, 4));
     }
     handle_clone(dcontext, flags);
+    if (TESTANY(CLONE_VFORK, flags))
+        diag_vfork_pre(dcontext);
     if ((flags & CLONE_VM) == 0) {
         LOG(THREAD, LOG_SYSCALLS, 1, "\tWARNING: CLONE_VM not set!\n");
     }
@@ -8378,6 +8399,67 @@ handle_clone_pre(dcontext_t *dcontext)
  */
 /* XXX: split out specific handlers into separate routines
  */
+/* lab-only: the app state of a thread across its vfork. */
+static void
+diag_vfork_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    if (ostd->diag_mc == NULL) {
+        ostd->diag_mc =
+            HEAP_TYPE_ALLOC(dcontext, priv_mcontext_t, ACCT_THREAD_MGT, UNPROTECTED);
+        ostd->diag_stack =
+            HEAP_ARRAY_ALLOC(dcontext, byte, 4096, ACCT_THREAD_MGT, UNPROTECTED);
+    }
+    *ostd->diag_mc = *mc;
+    ostd->diag_stack_len = 4096;
+    while (ostd->diag_stack_len > 0 &&
+           !d_r_safe_read((byte *)mc->xsp, ostd->diag_stack_len, ostd->diag_stack))
+        ostd->diag_stack_len /= 2;
+}
+
+static void
+diag_vfork_post(dcontext_t *dcontext, reg_t result)
+{
+    static const char *const names[] = { "rdi", "rsi", "rbp", "rsp", "rbx", "rdx",
+                                         "rcx", "rax", "r8",  "r9",  "r10", "r11",
+                                         "r12", "r13", "r14", "r15" };
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext), *old = ostd->diag_mc;
+    int tid = get_sys_thread_id();
+    if (old == NULL)
+        return;
+    reg_t *a = &old->xdi, *b = &mc->xdi;
+    for (int i = 0; i < 16; i++) {
+        /* rax is the result; rcx and r11 the kernel's. */
+        if (i == 6 || i == 7 || i == 11 || a[i] == b[i])
+            continue;
+        print_file(STDERR, "@@V tid %d child %d %s was " PFX " now " PFX "\n", tid,
+                   (int)result, names[i], a[i], b[i]);
+    }
+    if (old->xflags != mc->xflags || old->pc != mc->pc) {
+        print_file(STDERR, "@@V tid %d child %d flags " PFX " " PFX " pc " PFX " " PFX "\n",
+                   tid, (int)result, old->xflags, mc->xflags, old->pc, mc->pc);
+    }
+    for (int i = 0; i < 16; i++) {
+        if (memcmp(&old->simd[i], &mc->simd[i], 32) != 0)
+            print_file(STDERR, "@@V tid %d child %d ymm%d differs\n", tid, (int)result, i);
+    }
+    if (mc->xsp == old->xsp && ostd->diag_stack_len > 0) {
+        byte now[4096];
+        if (d_r_safe_read((byte *)mc->xsp, ostd->diag_stack_len, now)) {
+            int n = 0;
+            for (size_t o = 0; o + 8 <= ostd->diag_stack_len; o += 8) {
+                if (*(reg_t *)(now + o) != *(reg_t *)(ostd->diag_stack + o) && n++ < 6) {
+                    print_file(STDERR, "@@S tid %d child %d sp+%#x was " PFX " now " PFX "\n",
+                               tid, (int)result, (uint)o, *(reg_t *)(ostd->diag_stack + o),
+                               *(reg_t *)(now + o));
+                }
+            }
+        }
+    }
+}
+
 bool
 pre_system_call(dcontext_t *dcontext)
 {
@@ -10497,6 +10579,8 @@ post_system_call(dcontext_t *dcontext)
                 set_syscall_param(dcontext, SYSCALL_PARAM_CLONE_STACK,
                                   dcontext->sys_param1);
             }
+            if (TESTANY(CLONE_VFORK, cflags) && (ptr_int_t)MCXT_SYSCALL_RES(mc) > 0)
+                diag_vfork_post(dcontext, MCXT_SYSCALL_RES(mc));
             if (TESTANY(CLONE_VFORK, cflags))
                 cleanup_after_vfork_child_death(dcontext, MCXT_SYSCALL_RES(mc));
         } else if (sysnum == SYS_clone3 && dcontext->sys_param1 != 0) {
