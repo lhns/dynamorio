@@ -11870,7 +11870,7 @@ mutex_wait_contended_lock(mutex_t *lock, priv_mcontext_t *mc)
 #ifdef LINUX
         /* The trylock counted the lock its caller already did (VFORK_LOCK_NOTE). */
         if (vfork_children_watched != 0)
-            vfork_child_lock_note(-1);
+            vfork_child_lock_note(-1, lock, NULL);
 #endif
 
 #ifdef DEADLOCK_AVOIDANCE
