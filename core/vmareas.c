@@ -9670,6 +9670,9 @@ vm_area_unlink_incoming(dcontext_t *dcontext, app_pc pc)
     }
 }
 
+static bool
+check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed, bool listed);
+
 /* Decrements ref counts for thread-shared pending-deletion fragments,
  * and deletes those whose count has reached 0.
  * If dcontext==GLOBAL_DCONTEXT, does NOT check the ref counts and assumes it's
@@ -9678,9 +9681,6 @@ vm_area_unlink_incoming(dcontext_t *dcontext, app_pc pc)
  * fully freed yet though, but may be at any time after this call
  * returns, so caller should drop its ref to it).
  */
-static bool
-check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed, bool listed);
-
 bool
 vm_area_check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed)
 {
