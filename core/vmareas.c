@@ -570,6 +570,24 @@ typedef struct _multi_entry_t {
     app_pc pc;
 } multi_entry_t;
 
+/* LAB ONLY (lab-vmpoison): poison multi_entry_t on free, recording who freed it, and
+ * report a poisoned entry wherever a fraglist walk meets one.
+ */
+#define VMP_MAGIC 0xdeadf1a6u
+static volatile uint vmp_seq;
+static void
+vmp_report(fragment_t *e, const char *where, int k)
+{
+    multi_entry_t *m = (multi_entry_t *)e;
+    print_file(STDERR,
+               "VMPOISON %s.%d: entry " PFX " freed by tid %d seq %d from " PFX " / " PFX
+               "; now tid %d seq %d\n",
+               where, k, e, (int)(ptr_uint_t)m->prev_vmarea, (int)(ptr_uint_t)m->also_vmarea,
+               m->next_vmarea, m->pc, d_r_get_thread_id(), vmp_seq);
+    *(volatile int *)0x9 = 0;
+}
+#define VMP_CHK(e, where, k)                                                            do {                                                                                    fragment_t *vmp_e_ = (fragment_t *)(e);                                             if (vmp_e_ != NULL && vmp_e_->flags == VMP_MAGIC)                                       vmp_report(vmp_e_, where, k);                                               } while (0)
+
 /* macros to make dealing with both fragment_t and multi_entry_t easier */
 #define FRAG_MULTI(f) (TESTANY(FRAG_IS_EXTRA_VMAREA, (f)->flags))
 
@@ -5916,6 +5934,9 @@ prepend_entry_to_fraglist(vm_area_t *area, fragment_t *entry)
         __FUNCTION__, FRAG_PC(entry),
         TESTANY(FRAG_SHARED, entry->flags) ? "shared" : "private", area->start,
         area->end);
+    VMP_CHK(area->custom.frags, "prepend", 0);
+    if (area->custom.frags != NULL)
+        VMP_CHK(FRAG_PREV(area->custom.frags), "prepend", 1);
     FRAG_NEXT_ASSIGN(entry, area->custom.frags);
     /* prev wraps around, but not next */
     if (area->custom.frags != NULL) {
@@ -5937,6 +5958,8 @@ prepend_fraglist(dcontext_t *dcontext, vm_area_t *area, app_pc entry_pc, app_pc 
     multi_entry_t *e = (multi_entry_t *)nonpersistent_heap_alloc(
         dcontext, sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
     fragment_t *entry = (fragment_t *)e;
+    if (e->flags == VMP_MAGIC && (ptr_uint_t)e->prev_vmarea > 0x400000)
+        vmp_report(entry, "realloc-rewritten", 0);
     e->flags = FRAG_FAKE | FRAG_IS_EXTRA_VMAREA | /* distinguish from fragment_t */
         FRAG_IS_EXTRA_VMAREA_INIT;   /* indicate f field is a tag, not a fragment_t yet */
     if (dcontext == GLOBAL_DCONTEXT) /* shared */
@@ -8346,7 +8369,8 @@ check_thread_return:
 }
 
 static void
-remove_fraglist_entry(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area);
+remove_fraglist_entry_ex(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area, void *who);
+#define remove_fraglist_entry(dc, e, a) \n    remove_fraglist_entry_ex(dc, e, a, __builtin_return_address(0))
 
 /* page_pc must be aligned to the start of a page */
 void
@@ -8550,6 +8574,10 @@ vm_area_add_fragment(dcontext_t *dcontext, fragment_t *f, void *vmlist)
 
     /* swap f for the first multi_entry_t (the one in region of f->tag) */
     ASSERT(entry != NULL);
+    VMP_CHK(entry, "add_fragment", 0);
+    VMP_CHK(FRAG_PREV(entry), "add_fragment", 1);
+    VMP_CHK(FRAG_NEXT(entry), "add_fragment", 2);
+    VMP_CHK(FRAG_ALSO(entry), "add_fragment", 3);
     FRAG_NEXT_ASSIGN(f, FRAG_NEXT(entry));
     FRAG_PREV_ASSIGN(f, FRAG_PREV(entry));
     FRAG_ALSO_ASSIGN(f, FRAG_ALSO(entry));
@@ -8959,7 +8987,7 @@ vm_list_overlaps(dcontext_t *dcontext, void *vmlist, app_pc start, app_pc end)
  * DOES NOT update the also chain!
  */
 static void
-remove_fraglist_entry(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area)
+remove_fraglist_entry_ex(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area, void *who)
 {
     thread_data_t *data = GET_DATA(dcontext, entry->flags);
     fragment_t *prev;
@@ -8973,7 +9001,10 @@ remove_fraglist_entry(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area)
            !TESTANY(FRAG_WAS_DELETED, entry->flags));
     ASSERT(area_contains_frag_pc(area, entry));
 
+    VMP_CHK(entry, "remove", 0);
     prev = FRAG_PREV(entry);
+    VMP_CHK(prev, "remove", 1);
+    VMP_CHK(FRAG_NEXT(entry), "remove", 2);
     if (FRAG_NEXT(prev) == NULL || FRAG_NEXT(entry) == NULL) {
         /* need to know area */
         DEBUG_DECLARE(bool ok =)
@@ -9005,7 +9036,14 @@ remove_fraglist_entry(dcontext_t *dcontext, fragment_t *entry, vm_area_t *area)
         FRAG_ALSO_ASSIGN(entry, NULL);
     });
     if (FRAG_MULTI(entry)) {
-        nonpersistent_heap_free(MULTI_ALLOC_DC(dcontext, entry->flags), entry,
+        dcontext_t *vmp_dc = MULTI_ALLOC_DC(dcontext, entry->flags);
+        multi_entry_t *m = (multi_entry_t *)entry;
+        m->flags = VMP_MAGIC;
+        m->next_vmarea = (fragment_t *)__builtin_return_address(0);
+        m->pc = (app_pc)who;
+        m->prev_vmarea = (fragment_t *)(ptr_uint_t)d_r_get_thread_id();
+        m->also_vmarea = (fragment_t *)(ptr_uint_t)__sync_add_and_fetch(&vmp_seq, 1);
+        nonpersistent_heap_free(vmp_dc, entry,
                                 sizeof(multi_entry_t) HEAPACCT(ACCT_VMAREA_MULTI));
     }
     if (lock)
@@ -9580,6 +9618,7 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
             squash_traces_on_fraglist(&data->areas.buf[i]);
             for (entry = data->areas.buf[i].custom.frags; entry != NULL; entry = next) {
                 fragment_t *f = FRAG_FRAG(entry);
+                VMP_CHK(entry, "unlink_walk", 0);
                 next = FRAG_NEXT(entry);
                 ASSERT(f != next && "i#942: changing f's fraglist derails iteration");
                 /* case 9381: this shouldn't happen but we handle it to avoid crash */
