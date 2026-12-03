@@ -471,6 +471,8 @@ void
 signal_clone_unblock(dcontext_t *dcontext);
 bool
 signal_app_delivery_pending(dcontext_t *dcontext);
+void
+signal_forget_syscall_restart(dcontext_t *dcontext);
 
 dcontext_t *
 init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc);

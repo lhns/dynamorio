@@ -1548,6 +1548,22 @@ signal_app_delivery_pending(dcontext_t *dcontext)
     return false;
 }
 
+/* For os_restart_interrupted_syscall(), which runs the syscall again itself.  A
+ * pending signal that kept the syscall's context for its own restart (i#1145) would
+ * otherwise, when handled later, put the thread back into that syscall with the
+ * registers of then, wherever the thread has got to: a wait4 ran again for a child
+ * already reaped and returned ECHILD from inside posix_spawn.
+ */
+void
+signal_forget_syscall_restart(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        for (sigpending_t *p = info->sigpending[sig]; p != NULL; p = p->next)
+            p->use_sigcontext = false;
+    }
+}
+
 void
 signal_clone_unblock(dcontext_t *dcontext)
 {
