@@ -3232,6 +3232,12 @@ vfork_child_kill_gate(thread_id_t target)
                (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
                query_time_millis() < deadline)
             os_thread_yield();
+        if (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
+            (vfork_watch[i].held > 0 || vfork_watch[i].exiting)) {
+            print_file(STDERR, "@@G gate timed out: tid=%d held=%d exiting=%d acquiring=%d\n",
+                       (int)target, vfork_watch[i].held, vfork_watch[i].exiting,
+                       vfork_watch[i].acquiring);
+        }
         return;
     }
 }
