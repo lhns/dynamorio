@@ -848,6 +848,8 @@ OPTION_DEFAULT(uint_size, stack_size,
                /* Mac M1's page size is 16K. */
                IF_MACOSA64_ELSE(32 * 1024, 24 * 1024),
                "size of thread-private stacks, in KB")
+/* LAB ONLY (lab-vmpoison): 1 poisons freed multi_entry_t, 2 poisons freed fixed heap blocks. */
+OPTION_DEFAULT(uint, lab_poison, 0, "lab only: poison freed heap (1 multi entries, 2 blocks)")
 #ifdef UNIX
 /* signal_stack_size may be adjusted by adjust_defaults_for_page_size(). */
 OPTION_DEFAULT(uint_size, signal_stack_size, 24 * 1024,

@@ -4239,6 +4239,52 @@ heap_unit_extend_commitment(heap_unit_t *u, size_t size_need, uint prot)
 /* allocate storage on the DR heap
  * returns NULL iff caller needs to grab dynamo_vm_areas_lock() and retry
  */
+/* LAB ONLY (lab-vmpoison), -lab_poison 2: a freed fixed-size block of 40+ bytes carries a
+ * magic word (with the freeing thread), and up to three DR return addresses found on the
+ * freeing stack. Popping a block, or meeting its successor, without the magic means
+ * something wrote it after the free.
+ */
+#define HP_MAGIC 0x5a5a0000feedf1a6ULL
+#define HP_ON(sz) (DYNAMO_OPTION(lab_poison) == 2 && (sz) >= 40)
+static void
+hp_poison(heap_pc p)
+{
+    ptr_uint_t *w = (ptr_uint_t *)p;
+    ptr_uint_t probe;
+    ptr_uint_t *sp = &probe;
+    int i, n = 0;
+    w[1] = HP_MAGIC ^ ((ptr_uint_t)d_r_get_thread_id() << 32);
+    w[2] = w[3] = w[4] = 0;
+    for (i = 1; i < 24 && n < 3; i++) {
+        if (is_in_dynamo_dll((app_pc)sp[i]))
+            w[2 + n++] = sp[i];
+    }
+}
+static void
+hp_report(heap_pc p, const char *what)
+{
+    ptr_uint_t *w = (ptr_uint_t *)p;
+    print_file(STDERR,
+               "HPOISON %s: block " PFX " words " PFX " " PFX " " PFX " " PFX " " PFX
+               "; now tid %d\n",
+               what, p, w[0], w[1], w[2], w[3], w[4], d_r_get_thread_id());
+    *(volatile int *)0x9 = 0;
+}
+static void
+hp_check_pop(heap_pc p, size_t alloc_size)
+{
+    ptr_uint_t *w = (ptr_uint_t *)p;
+    ptr_uint_t next = w[0];
+    if (!HP_ON(alloc_size))
+        return;
+    if ((w[1] & 0xffffffffULL) != (HP_MAGIC & 0xffffffffULL))
+        hp_report(p, "popped block rewritten after free");
+    if (next != 0 && (next < 0x10000 || next >= 0x800000000000ULL || !ALIGNED(next, HEAP_ALIGNMENT)))
+        hp_report(p, "popped block's next pointer rewritten after free");
+    if (next != 0 && (((ptr_uint_t *)next)[1] & 0xffffffffULL) != (HP_MAGIC & 0xffffffffULL))
+        hp_report((heap_pc)next, "next free block rewritten after free");
+}
+
 static void *
 common_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t which))
 {
@@ -4371,6 +4417,7 @@ common_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t which))
         } else {
             /* fixed-length free block available */
             p = tu->free_list[bucket];
+            hp_check_pop(p, BLOCK_SIZES[bucket]);
             tu->free_list[bucket] = *((heap_pc *)p);
             ASSERT(ALIGNED(tu->free_list[bucket], HEAP_ALIGNMENT));
 #ifdef DEBUG_MEMORY
@@ -4717,6 +4764,8 @@ common_heap_free(thread_units_t *tu, void *p_void,
 #    endif
 #endif
 
+    if (bucket != BLOCK_TYPES - 1 && HP_ON(alloc_size))
+        hp_poison(p);
     /* write next pointer */
     *((heap_pc *)p) = tu->free_list[bucket];
     ASSERT(ALIGNED(tu->free_list[bucket], HEAP_ALIGNMENT));
