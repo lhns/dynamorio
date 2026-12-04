@@ -10356,6 +10356,7 @@ vm_area_flush_fragments(dcontext_t *dcontext, fragment_t *was_I_flushed)
                 }
                 ASSERT(TESTANY(FRAG_WAS_DELETED, FRAG_FRAG(entry)->flags));
                 ASSERT(FRAG_ALSO_DEL_OK(entry) == NULL);
+                vmp_self_free(dcontext, FRAG_FRAG(entry), 4);
                 fragment_delete(dcontext, FRAG_FRAG(entry),
                                 /* We used to leave link, vmarea, and htable removal
                                  * until here for private fragments, but for case
