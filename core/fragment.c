@@ -2524,8 +2524,46 @@ fragment_recreate_with_linkstubs(dcontext_t *dcontext, fragment_t *f_src)
  * obtained their fragment_t from fragment_recreate_with_linkstubs().
  */
 void
+/* LAB ONLY: ring of fragment frees, and a thread's flushtime, for vm_list_overlaps()'s
+ * chain check.
+ */
+typedef struct {
+    void *f, *who;
+    uint tid, ft;
+} vmp_fring_t;
+static vmp_fring_t vmp_fring[0x4000];
+static volatile uint vmp_fring_idx;
+void
+vmp_fring_dump(void *f)
+{
+    uint n = vmp_fring_idx, k, found = 0;
+    for (k = 1; k <= 0x4000 && k <= n && found < 3; k++) {
+        vmp_fring_t *r = &vmp_fring[(n - k) & 0x3fff];
+        if (r->f != f)
+            continue;
+        found++;
+        print_file(STDERR, "VMPFRING F " PFX " freed by tid %d flushtime %d who " PFX "\n",
+                   f, (int)r->tid, (int)r->ft, r->who);
+    }
+}
+uint
+vmp_flushtime(dcontext_t *dc)
+{
+    per_thread_t *pt = (per_thread_t *)dc->fragment_field;
+    return pt == NULL ? (uint)-1 : pt->flushtime_last_update;
+}
+
+void
 fragment_free(dcontext_t *dcontext, fragment_t *f)
 {
+    if (DYNAMO_OPTION(lab_poison) == 1) {
+        uint vi = __sync_fetch_and_add(&vmp_fring_idx, 1) & 0x3fff;
+        vmp_fring[vi].f = f;
+        vmp_fring[vi].who = __builtin_return_address(0);
+        vmp_fring[vi].tid = (uint)d_r_get_thread_id();
+        vmp_fring[vi].ft = flushtime_global;
+    }
+
     dcontext_t *alloc_dc = FRAGMENT_ALLOC_DC(dcontext, f->flags);
     uint heapsz;
     int direct_exits = 0;
