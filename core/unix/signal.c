@@ -230,11 +230,10 @@ typedef struct _clone_record_t {
     thread_sig_info_t info;
     thread_sig_info_t *parent_info;
     void *pcprofile_info;
-    /* The child starts with signals blocked (signal_clone_block()) and sets this mask
-     * once it can take them.
+    /* The child starts with signals blocked (signal_clone_block()) and sets its mask
+     * once it can take them (kernel_mask_apply()).
      */
     bool start_blocked;
-    kernel_sigset_t start_mask;
 #if defined(AARCHXX) || defined(RISCV64)
     /* To ensure we have the right value as of the point of the clone, we
      * store it here (we'll have races if we try to get it during new thread
@@ -586,37 +585,184 @@ app_ignore_in_kernel(thread_sig_info_t *info, int sig)
         !sig_is_alarm_signal(sig);
 }
 
-/* A signal the kernel ignores for the app (app_ignore_in_kernel()) and that the app
- * blocks is blocked in the kernel as well: natively a blocked signal is kept pending
- * even if ignored, for a handler set before it is unblocked, a signalfd, sigpending or
- * sigtimedwait, while an unblocked ignored one is dropped when sent.  It is unblocked
- * there again once the app unblocks it, whatever its action is by then.  Call after a
- * change to app_sigblocked or to an action.
+/* An asynchronous signal DR does not need itself: one the kernel can hold for the app
+ * while the app blocks it.  A signal the app ignores is one of these: natively a blocked
+ * signal is kept pending even if ignored, for a handler set before it is unblocked, a
+ * signalfd, sigpending or sigtimedwait, while an unblocked ignored one is dropped when
+ * sent.
+ */
+bool
+kernel_may_hold_for_app(thread_sig_info_t *info, int sig)
+{
+    return EMULATE_SIGMASK(info, sig) && sig != SUSPEND_SIGNAL &&
+        sig != NUDGESIG_SIGNUM && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
+        sig != SIGFPE && sig != SIGTRAP && sig != SIGKILL && sig != SIGSTOP &&
+        !sig_is_alarm_signal(sig);
+}
+
+/* The signals the kernel holds for the app: those it blocks (kernel_may_hold_for_app()),
+ * so the kernel keeps them pending, in order and counted, on the thread or the process
+ * as sent, for sigwaitinfo, a signalfd, sigpending, or a handler once they are
+ * unblocked, and routes a process-wide one to a thread that does not block it.  Not
+ * those a signalfd of ours emulates with a pipe: DR has to receive them.  A pure
+ * function of info, so that it is safe in our signal handler too.
  */
 static void
-kernel_ignored_blocks_sync(thread_sig_info_t *info)
+kernel_hold_compute(thread_sig_info_t *info, kernel_sigset_t *set)
 {
-    kernel_sigset_t add, del;
-    bool adds = false, dels = false;
-    kernel_sigemptyset(&add);
-    kernel_sigemptyset(&del);
+    kernel_sigemptyset(set);
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
-        bool app_blocks = kernel_sigismember(&info->app_sigblocked, sig);
-        bool ours = kernel_sigismember(&info->kernel_blocked_for_app, sig);
-        if (app_blocks && !ours && app_ignore_in_kernel(info, sig)) {
-            kernel_sigaddset(&add, sig);
-            kernel_sigaddset(&info->kernel_blocked_for_app, sig);
-            adds = true;
-        } else if (!app_blocks && ours) {
-            kernel_sigaddset(&del, sig);
-            kernel_sigdelset(&info->kernel_blocked_for_app, sig);
-            dels = true;
+        if (kernel_sigismember(&info->app_sigblocked, sig) &&
+            kernel_may_hold_for_app(info, sig) && info->signalfd[sig] == NULL)
+            kernel_sigaddset(set, sig);
+    }
+}
+
+/* The kernel's mask for this thread: what it holds for the app, and what DR keeps
+ * blocked while it works on its pending list (receive_pending_signal(), including
+ * record_pending_signal()'s overflow_block()).  It is the one owner of the mask outside
+ * our signal handler (kernel_mask_apply()) and inside it (kernel_mask_to_frame()),
+ * absolute, so that no relative block and unblock can undo another.  What stays outside
+ * it: save-and-restore pairs for a short stretch (a probe, setjmp, a thread's exit,
+ * suspension), and the window of a clone (clone_mask_saved).
+ */
+static void
+kernel_mask_compute(thread_sig_info_t *info, kernel_sigset_t *set)
+{
+    kernel_hold_compute(info, set);
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&info->receive_blocked, sig) ||
+            kernel_sigismember(&info->overflow_blocked, sig))
+            kernel_sigaddset(set, sig);
+    }
+}
+
+/* With -no_intercept_all_signals the app's own mask changes reach the kernel for the
+ * signals we do not emulate (the syscall runs with the others removed): those bits are
+ * the kernel's, from, not ours to compute.
+ */
+static void
+kernel_mask_keep(thread_sig_info_t *info, kernel_sigset_t *set, kernel_sigset_t *from)
+{
+    if (DYNAMO_OPTION(intercept_all_signals))
+        return;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (!EMULATE_SIGMASK(info, sig) && kernel_sigismember(from, sig))
+            kernel_sigaddset(set, sig);
+    }
+}
+
+/* Puts one instance back in the kernel's queue for this thread, blocked there. */
+static void
+kernel_requeue(int sig, kernel_siginfo_t *si)
+{
+    if (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                          get_sys_thread_id(), sig, si) != 0) {
+        /* Never lose it: a plain one, without the siginfo. */
+        dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(), sig);
+    }
+}
+
+#define KERNEL_DRAIN_MAX 16
+
+/* Signals the kernel holds from now on (newly), while DR has instances pending for
+ * them: they came in before the app blocked the signal.  They move to the kernel, in
+ * order: the kernel's own instances, queued since it blocked the signal and so newer,
+ * are taken out first (a zero-timeout sigtimedwait), then DR's go in, then those.  A
+ * non-real-time signal is counted once, so DR's instance is dropped if the kernel has
+ * one.  A sender racing with this can still slip one in ahead.  Not while
+ * receive_pending_signal() works on the list, whose entries it may be using: the
+ * handler's own mask blocks signals that stay in DR's list, delivered when unblocked
+ * (a known limit, with sigtimedwait and sigpending looking at DR's list too).
+ */
+static void
+kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
+{
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        /* One unblocked when it came (a mask-changing syscall, i#4998) is to be delivered
+         * as it is, not sent back to the kernel.
+         */
+        if (!kernel_sigismember(newly, sig) || info->sigpending[sig] == NULL ||
+            info->sigpending[sig]->unblocked_at_receipt)
+            continue;
+        kernel_sigset_t one;
+        kernel_siginfo_t drained[KERNEL_DRAIN_MAX];
+        int ndrained = 0;
+        bool kernel_has = false;
+        kernel_sigemptyset(&one);
+        kernel_sigaddset(&one, sig);
+        if (sig_is_real_time(sig)) {
+            struct {
+                long tv_sec;
+                long tv_nsec;
+            } zero = { 0, 0 };
+            while (ndrained < KERNEL_DRAIN_MAX &&
+                   dynamorio_syscall(SYS_rt_sigtimedwait, 4, &one, &drained[ndrained],
+                                     &zero, sizeof(one)) == sig)
+                ndrained++;
+        } else {
+            kernel_sigset_t pend;
+            kernel_sigemptyset(&pend);
+            if (dynamorio_syscall(SYS_rt_sigpending, 2, &pend, sizeof(pend)) == 0)
+                kernel_has = kernel_sigismember(&pend, sig);
+        }
+        bool first = true;
+        sigpending_t *p;
+        while ((p = info->sigpending[sig]) != NULL) {
+            info->sigpending[sig] = p->next;
+            if (sig_is_real_time(sig) || (first && !kernel_has))
+                kernel_requeue(sig, &p->rt_frame.info);
+            first = false;
+            special_heap_free(info->sigheap, p);
+            info->num_pending--;
+        }
+        for (int i = 0; i < ndrained; i++)
+            kernel_requeue(sig, &drained[i]);
+    }
+}
+
+/* Sets the kernel's mask, outside our signal handler, after a change to what it is
+ * computed from (app_sigblocked, a signalfd).  The caller holds sigblocked_lock when the
+ * thread's mask can change under it.  While a clone has the mask blocked for the child
+ * (clone_mask_saved), it is what signal_clone_unblock() restores that changes.
+ */
+static void
+kernel_mask_apply(thread_sig_info_t *info)
+{
+    kernel_sigset_t held, newly, mask;
+    bool any_new = false;
+    kernel_hold_compute(info, &held);
+    kernel_sigemptyset(&newly);
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&held, sig) &&
+            !kernel_sigismember(&info->kernel_held, sig)) {
+            kernel_sigaddset(&newly, sig);
+            any_new = true;
         }
     }
-    if (adds)
-        sigprocmask_syscall(SIG_BLOCK, &add, NULL, sizeof(add));
-    if (dels)
-        sigprocmask_syscall(SIG_UNBLOCK, &del, NULL, sizeof(del));
+    info->kernel_held = held;
+    kernel_mask_compute(info, &mask);
+    if (!DYNAMO_OPTION(intercept_all_signals)) {
+        kernel_sigset_t cur;
+        sigprocmask_syscall(SIG_SETMASK, NULL, &cur, sizeof(cur));
+        kernel_mask_keep(info, &mask, &cur);
+    }
+    if (!info->clone_mask_saved)
+        sigprocmask_syscall(SIG_SETMASK, &mask, NULL, sizeof(mask));
+    if (any_new && !info->accessing_sigpending)
+        kernel_hold_transition(info, &newly);
+}
+
+/* The kernel's mask for our sigreturn from our signal handler to set, in the frame of
+ * the interrupted context, as kernel_mask_apply() does outside it.
+ */
+static void
+kernel_mask_to_frame(thread_sig_info_t *info, kernel_ucontext_t *ucxt)
+{
+    kernel_sigset_t old = *SIGMASK_FROM_UCXT(ucxt);
+    kernel_mask_compute(info, SIGMASK_FROM_UCXT(ucxt));
+    kernel_mask_keep(info, SIGMASK_FROM_UCXT(ucxt), &old);
+    kernel_hold_compute(info, &info->kernel_held);
 }
 
 /* We assume that signal handlers will be shared most of the time
@@ -1283,6 +1429,10 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int i;
     if (record != NULL) {
+        /* The child inherits the mask its parent had at the clone: natively the kernel
+         * does, and now ours holds for the app what the app blocks.
+         */
+        info->app_sigblocked = record->info.app_sigblocked;
         LOG(THREAD, LOG_ASYNCH, 1, "continuation pc is " PFX "\n",
             record->continuation_pc);
         dcontext->next_tag = record->continuation_pc;
@@ -1497,8 +1647,9 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
     info->fully_initialized = true;
     /* Signals sent to this thread until now waited, blocked by signal_clone_block(). */
     if (record != NULL && record->start_blocked) {
-        sigprocmask_syscall(SIG_SETMASK, &record->start_mask, NULL,
-                            sizeof(record->start_mask));
+        d_r_mutex_lock(&info->sigblocked_lock);
+        kernel_mask_apply(info);
+        d_r_mutex_unlock(&info->sigblocked_lock);
     }
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
 }
@@ -1536,11 +1687,10 @@ signal_clone_block(dcontext_t *dcontext, void *clone_record)
         }
         if (info->sighand->is_shared)
             d_r_mutex_unlock(&info->sighand->lock);
-        sigprocmask_syscall(SIG_BLOCK, &set, &info->clone_saved_mask, sizeof(set));
+        sigprocmask_syscall(SIG_BLOCK, &set, NULL, sizeof(set));
     } else
-        block_all_noncrash_signals_except(&info->clone_saved_mask, 1, SUSPEND_SIGNAL);
+        block_all_noncrash_signals_except(NULL, 1, SUSPEND_SIGNAL);
     info->clone_mask_saved = true;
-    record->start_mask = info->clone_saved_mask;
     record->start_blocked = true;
 }
 
@@ -1603,8 +1753,9 @@ signal_clone_unblock(dcontext_t *dcontext)
     if (info == NULL || !info->clone_mask_saved)
         return;
     info->clone_mask_saved = false;
-    sigprocmask_syscall(SIG_SETMASK, &info->clone_saved_mask, NULL,
-                        sizeof(info->clone_saved_mask));
+    d_r_mutex_lock(&info->sigblocked_lock);
+    kernel_mask_apply(info);
+    d_r_mutex_unlock(&info->sigblocked_lock);
 }
 
 /* When taking over existing app threads, we assume they're using pthreads and
@@ -2423,11 +2574,9 @@ handle_sigaction(dcontext_t *dcontext, int sig, const kernel_sigaction_t *act,
         if (act != NULL) {
             /* The kernel ignores what the app ignores (app_ignore_in_kernel()), and
              * runs our handler for everything else.  One the app blocks is blocked in
-             * the kernel first, so none sent meanwhile is dropped.
+             * the kernel already (kernel_mask_apply()), so none sent meanwhile is
+             * dropped.
              */
-            d_r_mutex_lock(&info->sigblocked_lock);
-            kernel_ignored_blocks_sync(info);
-            d_r_mutex_unlock(&info->sigblocked_lock);
             if (app_ignore_in_kernel(info, sig))
                 set_ignore_signal_action(sig);
             else if (info->sighand->action[sig] == NULL ||
@@ -2729,7 +2878,7 @@ set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
 }
 
 /* set_blocked() outside our signal handler, whose sigreturn would undo a change to the
- * kernel's mask: with kernel_ignored_blocks_sync().
+ * kernel's mask: with kernel_mask_apply().
  */
 static void
 set_blocked_and_sync(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
@@ -2737,7 +2886,7 @@ set_blocked_and_sync(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     set_blocked(dcontext, set, absolute);
     d_r_mutex_lock(&info->sigblocked_lock);
-    kernel_ignored_blocks_sync(info);
+    kernel_mask_apply(info);
     d_r_mutex_unlock(&info->sigblocked_lock);
 }
 
@@ -2745,6 +2894,74 @@ void
 signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset)
 {
     set_blocked_and_sync(dcontext, sigset, true /*absolute*/);
+}
+
+void
+signal_kernel_mask_resync(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    d_r_mutex_lock(&info->sigblocked_lock);
+    kernel_mask_apply(info);
+    d_r_mutex_unlock(&info->sigblocked_lock);
+}
+
+void
+signal_exec_pre(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    /* The new image inherits the kernel's mask, and its DR takes the app's from it:
+     * exactly the app's, none of the temporary ones.  Not the signals DR may still need
+     * from here to the exec.
+     */
+    kernel_sigset_t set = info->app_sigblocked;
+    kernel_sigdelset(&set, SUSPEND_SIGNAL);
+    kernel_sigdelset(&set, SIGSEGV);
+    kernel_sigdelset(&set, SIGBUS);
+    sigprocmask_syscall(SIG_SETMASK, &set, NULL, sizeof(set));
+}
+
+void
+signal_exec_failed(dcontext_t *dcontext)
+{
+    signal_kernel_mask_resync(dcontext);
+}
+
+/* The signals DR holds for the app in this thread, while the app blocks them (see
+ * kernel_hold_transition() for how they come to be): sigtimedwait takes one first,
+ * being older than any the kernel holds, and sigpending includes them.  Not while
+ * receive_pending_signal() works on the list.
+ */
+int
+signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t *out)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info->num_pending == 0 || info->accessing_sigpending)
+        return 0;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        sigpending_t *p = info->sigpending[sig];
+        if (p == NULL || !kernel_sigismember(set, sig) ||
+            !kernel_sigismember(&info->app_sigblocked, sig) || p->unblocked_at_receipt)
+            continue;
+        *out = p->rt_frame.info;
+        info->sigpending[sig] = p->next;
+        special_heap_free(info->sigheap, p);
+        info->num_pending--;
+        return sig;
+    }
+    return 0;
+}
+
+void
+signal_dr_held_pending(dcontext_t *dcontext, kernel_sigset_t *set)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info->num_pending == 0)
+        return;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (info->sigpending[sig] != NULL &&
+            kernel_sigismember(&info->app_sigblocked, sig))
+            kernel_sigaddset(set, sig);
+    }
 }
 
 void
@@ -2764,7 +2981,7 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
         sigprocmask_syscall(SIG_SETMASK, &info->app_sigblocked, NULL,
                             sizeof(info->app_sigblocked));
         /* The kernel has the app's whole mask now. */
-        kernel_sigemptyset(&info->kernel_blocked_for_app);
+        kernel_sigemptyset(&info->kernel_held);
         d_r_mutex_unlock(&info->sigblocked_lock);
     } else {
         /* Normally we get here just once at takeover, but if we have threads
@@ -2780,9 +2997,13 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
                 ATOMIC_INC(int, info->sighand->threads_unmasked[i]);
         }
         d_r_mutex_lock(&info->sigblocked_lock);
-        unblock_all_signals(&info->app_sigblocked);
-        kernel_sigemptyset(&info->kernel_blocked_for_app);
-        kernel_ignored_blocks_sync(info);
+        /* The mask we found goes straight to the one we hold for the app: no moment
+         * with every signal unblocked, in which one the app blocks would reach DR.
+         */
+        sigprocmask_syscall(SIG_SETMASK, NULL, &info->app_sigblocked,
+                            sizeof(info->app_sigblocked));
+        kernel_sigemptyset(&info->kernel_held);
+        kernel_mask_apply(info);
         d_r_mutex_unlock(&info->sigblocked_lock);
         for (int i = 1; i <= MAX_SIGNUM; i++) {
             if (!EMULATE_SIGMASK(info, i))
@@ -2948,7 +3169,7 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
          * get w/o dynamo?  This goes away if we deliver signals
          * prior to letting app do a syscall.
          */
-        kernel_ignored_blocks_sync(info);
+        kernel_mask_apply(info);
         check_signals_pending(dcontext, info);
     }
     d_r_mutex_unlock(&info->sigblocked_lock);
@@ -2971,6 +3192,12 @@ handle_post_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int i;
     if (!DYNAMO_OPTION(intercept_all_signals)) {
+        /* The syscall ran with the emulated signals removed from its set, which changed
+         * the kernel's mask: set it again.
+         */
+        d_r_mutex_lock(&info->sigblocked_lock);
+        kernel_mask_apply(info);
+        d_r_mutex_unlock(&info->sigblocked_lock);
         /* Restore app memory.
          * XXX i#1187: See comment in handle_sigprocmask about read-only
          * app_set. Ideally, we would replace app_set with our own copy
@@ -3042,9 +3269,15 @@ handle_sigsuspend(dcontext_t *dcontext, kernel_sigset_t *set, size_t sigsetsize)
         if (EMULATE_SIGMASK(info, i) && kernel_sigismember(set, i)) {
             ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
             kernel_sigaddset(&info->app_sigblocked, i);
-            kernel_sigdelset(set, i);
         }
     }
+    /* The kernel waits with what it holds for the app under the temporary mask: what
+     * that unblocks ends the wait, as natively.  Its own mask is restored when the wait
+     * ends.
+     */
+    kernel_sigset_t temp = *set;
+    kernel_mask_compute(info, set);
+    kernel_mask_keep(info, set, &temp);
 #ifdef DEBUG
     if (d_r_stats->loglevel >= 3 && (d_r_stats->logmask & LOG_ASYNCH) != 0) {
         LOG(THREAD, LOG_ASYNCH, 3, "in sigsuspend, blocked signals are now:\n");
@@ -3073,11 +3306,7 @@ terminate_sigsuspend(dcontext_t *dcontext, thread_sig_info_t *info,
     }
     info->in_sigsuspend = false;
     /* Update the set to restore to post-signal-delivery. */
-#ifdef MACOS
-    ucxt->uc_sigmask = *(__darwin_sigset_t *)&info->app_sigblocked;
-#else
-    ucxt->uc_sigmask = info->app_sigblocked;
-#endif
+    kernel_mask_to_frame(info, ucxt);
     DOLOG(3, LOG_ASYNCH, {
         LOG(THREAD, LOG_ASYNCH, 3, "after sigsuspend, blocked signals are now:\n");
         dump_sigset(dcontext, &info->app_sigblocked);
@@ -6767,6 +6996,10 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
     if ((info->sighand->action[sig]->flags & SA_NOMASK) == 0)
         kernel_sigaddset(&blocked, sig);
     set_blocked(dcontext, &blocked, false /*relative: OR these in*/);
+    /* The handler's mask goes to the kernel through our frame, which our sigreturn
+     * restores: as kernel_mask_apply() does outside our handler.
+     */
+    kernel_mask_to_frame(info, uc);
 
     /* Doesn't matter what most app registers are, signal handler doesn't
      * expect anything except the frame on the stack.  We do need to set xsp,
@@ -8025,40 +8258,25 @@ async_signal_set(kernel_sigset_t *set)
 static void
 receive_block(thread_sig_info_t *info)
 {
-    kernel_sigset_t set, old;
-    async_signal_set(&set);
-    sigprocmask_syscall(SIG_BLOCK, &set, &old, sizeof(set));
-    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (kernel_sigismember(&old, sig))
-            kernel_sigdelset(&set, sig);
-    }
-    info->receive_blocked = set;
+    async_signal_set(&info->receive_blocked);
+    kernel_mask_apply(info);
 }
 
 /* Undoes receive_block(), and overflow_block() for a signal none of which is pending
- * here any more or once the pending list is half empty,
- * except for a signal blocked for the app in the kernel since
- * (kernel_ignored_blocks_sync()), which stays blocked.  Unblocking is relative, so it
- * keeps any other change made meanwhile.
+ * here any more or once the pending list is half empty.  What the kernel holds for the
+ * app stays blocked: the mask is computed (kernel_mask_compute()).
  */
 static void
 receive_unblock(thread_sig_info_t *info)
 {
-    kernel_sigset_t set = info->receive_blocked;
     kernel_sigemptyset(&info->receive_blocked);
     bool half_empty = info->num_pending <= DYNAMO_OPTION(max_pending_signals) / 2;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         if (kernel_sigismember(&info->overflow_blocked, sig) &&
-            (half_empty || info->sigpending[sig] == NULL)) {
-            kernel_sigaddset(&set, sig);
+            (half_empty || info->sigpending[sig] == NULL))
             kernel_sigdelset(&info->overflow_blocked, sig);
-        }
     }
-    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (kernel_sigismember(&info->kernel_blocked_for_app, sig))
-            kernel_sigdelset(&set, sig);
-    }
-    sigprocmask_syscall(SIG_UNBLOCK, &set, NULL, sizeof(set));
+    kernel_mask_apply(info);
 }
 
 /* Near max_pending_signals the pending list would need a new heap unit, which is
@@ -8328,8 +8546,8 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
 
         /* Discard blocked signals, re-set from prev mask stored in frame. */
         set_blocked_and_sync(dcontext, SIGMASK_FROM_UCXT(ucxt), true /*absolute*/);
-        /* As changed by set_blocked_and_sync(). */
-        sigprocmask_syscall(SIG_SETMASK, NULL, &our_mask, sizeof(our_mask));
+        /* As set by set_blocked_and_sync(). */
+        kernel_mask_compute(info, &our_mask);
         /* Restore DR's so sigreturn syscall won't change it. */
         *SIGMASK_FROM_UCXT(ucxt) = our_mask;
     }
@@ -8366,8 +8584,8 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
         ucxt = &frame->uc; /* we leave ucxt NULL for x86: not needed there */
 #    endif
         set_blocked_and_sync(dcontext, &prevset, true /*absolute*/);
-        /* As changed by set_blocked_and_sync(). */
-        sigprocmask_syscall(SIG_SETMASK, NULL, &our_mask, sizeof(our_mask));
+        /* As set by set_blocked_and_sync(). */
+        kernel_mask_compute(info, &our_mask);
         /* Restore DR's so sigreturn syscall won't change it. */
         convert_rt_mask_to_nonrt(frame, &our_mask);
     }
