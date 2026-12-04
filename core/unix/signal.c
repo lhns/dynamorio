@@ -387,6 +387,9 @@ dump_unmasked(dcontext_t *dcontext, const char *where)
 static bool
 is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 
+static bool
+is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
+
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
 {
@@ -6590,6 +6593,25 @@ main_signal_handler_C(byte *xsp)
              * is still NULL).
              */
             return;
+#ifdef LINUX
+        } else if (sig == SUSPEND_SIGNAL && dcontext == NULL && dynamo_started &&
+                   !is_signal_for_us(siginfo, SUSPEND_SIGNAL)) {
+            /* The app's own: this thread is starting or exiting, and keeps our
+             * signal unblocked only for our synch (natively the app blocks
+             * everything across clone).  Back to the process, for a thread that
+             * can take it: once we run the app, one has a dcontext.  Taken for a
+             * takeover, it crashed here (no thread data).
+             */
+            LOG(GLOBAL, LOG_ASYNCH, 1,
+                "app's signal %d in thread %d with no dcontext: requeued\n", sig,
+                get_sys_thread_id());
+            /* The kernel takes another thread's si_code >= 0 only from kill(). */
+            if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig,
+                                  siginfo) != 0 &&
+                dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0)
+                RSTATS_INC(num_signals_dropped); /* EAGAIN at RLIMIT_SIGPENDING */
+            return;
+#endif
         } else if (sig == SUSPEND_SIGNAL && dcontext == NULL) {
             /* We sent SUSPEND_SIGNAL to a thread we don't control (no
              * dcontext), which means we want to take over.
