@@ -8916,6 +8916,7 @@ squash_traces_on_fraglist(vm_area_t *area)
                     "\tsquashing trace of thread " TIDFMT " grown into the flush\n",
                     owner->owning_thread);
                 STATS_INC(num_flush_late_trace_squash);
+                print_file(STDERR, "LATESQUASH tid %d\n", d_r_get_thread_id()); /* LAB ONLY */
                 trace_abort(owner);
                 next = area->custom.frags;
             }
