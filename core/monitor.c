@@ -421,6 +421,21 @@ trace_lists_hold(dcontext_t *dcontext, void *entry)
     return false;
 }
 
+/* LAB ONLY: k 0 trace_tag, 1 trace_vmlist, 2 num_blks, 3 blk_info[i].vmlist */
+void *
+vmp_md_get(dcontext_t *dc, int k, uint i)
+{
+    monitor_data_t *md = (monitor_data_t *)dc->monitor_field;
+    if (md == NULL)
+        return NULL;
+    switch (k) {
+    case 0: return md->trace_tag;
+    case 1: return md->trace_vmlist;
+    case 2: return (void *)(ptr_uint_t)md->num_blks;
+    default: return i < md->num_blks ? md->blk_info[i].vmlist : NULL;
+    }
+}
+
 app_pc
 cur_trace_tag(dcontext_t *dcontext)
 {

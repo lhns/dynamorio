@@ -9725,6 +9725,47 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
                 next = FRAG_NEXT(entry);
                 ASSERT(f != next && "i#942: changing f's fraglist derails iteration");
                 /* case 9381: this shouldn't happen but we handle it to avoid crash */
+                if (FRAG_MULTI_INIT(entry) && DYNAMO_OPTION(lab_poison) == 1) {
+                    /* LAB ONLY: whose in-progress list is this, and why not squashed? */
+                    extern void *vmp_md_get(dcontext_t * dc, int k, uint i);
+                    uint ow = ((multi_entry_t *)entry)->vmp_owner, b, nb;
+                    thread_record_t *tr = thread_lookup(ow);
+                    dcontext_t *odc = tr == NULL ? NULL : tr->dcontext;
+                    int where = -1, blk = -1;
+                    fragment_t *x;
+                    if (odc != NULL) {
+                        void *tl = vmp_md_get(odc, 1, 0);
+                        where = (vmp_md_get(odc, 0, 0) != NULL ? 1 : 0) |
+                            (is_couldbelinking(odc) ? 16 : 0) |
+                            (tl != NULL && vm_list_overlaps(odc, tl, start, end) ? 8 : 0);
+                        for (x = (fragment_t *)tl; x != NULL; x = FRAG_ALSO(x)) {
+                            if (x == entry)
+                                where |= 2;
+                        }
+                        nb = (uint)(ptr_uint_t)vmp_md_get(odc, 2, 0);
+                        for (b = 0; b < nb; b++) {
+                            for (x = (fragment_t *)vmp_md_get(odc, 3, b); x != NULL;
+                                 x = FRAG_ALSO(x)) {
+                                if (x == entry) {
+                                    where |= 4;
+                                    blk = (int)b;
+                                }
+                            }
+                        }
+                    }
+                    print_file(STDERR,
+                               "VMPSTALE entry " PFX " owner %d aseq %d tag " PFX
+                               " pc " PFX "; walker tid %d data %s region " PFX "-" PFX
+                               "; owner where 0x%x blk %d of %d trace_tag " PFX " head " PFX
+                               "\n",
+                               entry, (int)ow, (int)((multi_entry_t *)entry)->vmp_aseq,
+                               FRAG_FRAG(entry), FRAG_PC(entry), d_r_get_thread_id(),
+                               data == shared_data ? "shared" : "private", start, end,
+                               where, blk,
+                               odc == NULL ? -1 : (int)(ptr_uint_t)vmp_md_get(odc, 2, 0),
+                               odc == NULL ? NULL : vmp_md_get(odc, 0, 0),
+                               odc == NULL ? NULL : vmp_md_get(odc, 1, 0));
+                }
                 if (FRAG_MULTI_INIT(entry)) {
                     ASSERT(false && "stale multi-init entry on frags list");
                     /* stale init entry, just remove it */
