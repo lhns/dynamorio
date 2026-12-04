@@ -580,12 +580,24 @@ app_ignore_in_kernel(thread_sig_info_t *info, int sig)
         !sig_is_alarm_signal(sig);
 }
 
-/* A signal the kernel ignores for the app (app_ignore_in_kernel()) and that the app
- * blocks is blocked in the kernel as well: natively a blocked signal is kept pending
- * even if ignored, for a handler set before it is unblocked, a signalfd, sigpending or
- * sigtimedwait, while an unblocked ignored one is dropped when sent.  It is unblocked
- * there again once the app unblocks it, whatever its action is by then.  Call after a
- * change to app_sigblocked or to an action.
+/* An asynchronous signal DR does not need itself: one the kernel can hold for the app
+ * while the app blocks it.
+ */
+static bool
+kernel_may_hold_for_app(thread_sig_info_t *info, int sig)
+{
+    return EMULATE_SIGMASK(info, sig) && sig != SUSPEND_SIGNAL &&
+        sig != NUDGESIG_SIGNUM && sig != SIGSEGV && sig != SIGBUS && sig != SIGILL &&
+        sig != SIGFPE && sig != SIGTRAP && sig != SIGKILL && sig != SIGSTOP &&
+        !sig_is_alarm_signal(sig);
+}
+
+/* A signal the app blocks is blocked in the kernel as well (kernel_may_hold_for_app()),
+ * as natively: the kernel keeps it pending, in order and counted, on the thread or the
+ * process as sent, for sigwaitinfo, a signalfd, sigpending, or a handler once it is
+ * unblocked; and it routes a process-wide one to a thread that does not block it.  It
+ * is unblocked there again once the app unblocks it.  Call after a change to
+ * app_sigblocked or to an action.
  */
 static void
 kernel_ignored_blocks_sync(thread_sig_info_t *info)
@@ -597,7 +609,8 @@ kernel_ignored_blocks_sync(thread_sig_info_t *info)
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         bool app_blocks = kernel_sigismember(&info->app_sigblocked, sig);
         bool ours = kernel_sigismember(&info->kernel_blocked_for_app, sig);
-        if (app_blocks && !ours && app_ignore_in_kernel(info, sig)) {
+        if (app_blocks && !ours &&
+            (app_ignore_in_kernel(info, sig) || kernel_may_hold_for_app(info, sig))) {
             kernel_sigaddset(&add, sig);
             kernel_sigaddset(&info->kernel_blocked_for_app, sig);
             adds = true;
@@ -6698,6 +6711,19 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
     if ((info->sighand->action[sig]->flags & SA_NOMASK) == 0)
         kernel_sigaddset(&blocked, sig);
     set_blocked(dcontext, &blocked, false /*relative: OR these in*/);
+    /* The handler's mask goes to the kernel through our frame, which our sigreturn
+     * restores: as kernel_ignored_blocks_sync() does outside our handler.
+     */
+    d_r_mutex_lock(&info->sigblocked_lock);
+    for (int i = 1; i <= MAX_SIGNUM; i++) {
+        if (kernel_sigismember(&info->app_sigblocked, i) &&
+            !kernel_sigismember(&info->kernel_blocked_for_app, i) &&
+            kernel_may_hold_for_app(info, i)) {
+            kernel_sigaddset(&info->kernel_blocked_for_app, i);
+            kernel_sigaddset(SIGMASK_FROM_UCXT(&our_frame->uc), i);
+        }
+    }
+    d_r_mutex_unlock(&info->sigblocked_lock);
 
     /* Doesn't matter what most app registers are, signal handler doesn't
      * expect anything except the frame on the stack.  We do need to set xsp,

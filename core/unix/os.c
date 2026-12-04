@@ -9028,12 +9028,10 @@ pre_system_call(dcontext_t *dcontext)
         else
 #    endif
             dcontext->sys_param3 = sys_param(dcontext, 3);
-        new_result = handle_pre_signalfd(
-            dcontext, (int)dcontext->sys_param0, (kernel_sigset_t *)dcontext->sys_param1,
-            (size_t)dcontext->sys_param2, (int)dcontext->sys_param3);
-        execute_syscall = false;
-        /* since non-Mac, we can use this even if the call failed */
-        set_success_return_val(dcontext, new_result);
+        /* The kernel holds what the app blocks (kernel_ignored_blocks_sync()), so the
+         * kernel's own signalfd sees it.
+         */
+        (void)new_result;
         break;
     }
 #endif
