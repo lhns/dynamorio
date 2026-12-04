@@ -1055,8 +1055,9 @@ synch_with_thread(thread_id_t id, bool block, bool hold_initexit_lock,
             }
 #ifdef UNIX
             /* A thread waiting in vfork would not take the suspend signal before its
-             * child execs or exits.  The process is ending, so the kernel ends it; its
-             * state is leaked, as it may yet wake.
+             * child execs or exits, and one already gone from the kernel never will.
+             * The process is ending, so the kernel ends the first; the state of both
+             * is leaked, as the first may yet wake.
              */
             bool abandoned = false, suspended;
             if (THREAD_SYNCH_IS_TERMINATED(desired_state)) {
@@ -1065,8 +1066,8 @@ synch_with_thread(thread_id_t id, bool block, bool hold_initexit_lock,
             } else
                 suspended = os_thread_suspend(trec);
             if (abandoned) {
-                LOG(THREAD, LOG_SYNCH, 2, "Thread " TIDFMT " waits in vfork: abandoned\n",
-                    id);
+                LOG(THREAD, LOG_SYNCH, 2,
+                    "Thread " TIDFMT " waits in vfork or is gone: abandoned\n", id);
                 adjust_wait_at_safe_spot(trec->dcontext, -1);
                 remove_thread(id);
                 res = THREAD_SYNCH_RESULT_SUCCESS;
