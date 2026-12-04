@@ -2653,7 +2653,7 @@ void
 os_tls_exit(local_state_t *local_state, bool other_thread)
 {
 #ifdef HAVE_TLS
-#    if defined(X86) && !defined(MACOS64)
+#    if defined(X86) && !defined(MACOS64) && !defined(SINGLE_SEGMENT_TLS)
     static const ptr_uint_t zero = 0;
 #    endif /* X86 */
     /* We can't read from fs: as we can be called from other threads */
