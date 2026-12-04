@@ -8042,8 +8042,8 @@ signal_check_receive_unblocked(dcontext_t *dcontext)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     if (info == NULL)
         return;
-    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (kernel_sigismember(&info->receive_blocked, sig)) {
+    for (int i = 0; i < _NSIG_WORDS; i++) {
+        if (info->receive_blocked.sig[i] != 0) {
             ASSERT(false && "left receive_pending_signal() with signals blocked");
             receive_unblock(info);
             return;
