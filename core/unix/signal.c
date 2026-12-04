@@ -5493,6 +5493,18 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 at_auto_restart_syscall = true;
                 ostd->syscall_eintr_by_us = true;
                 os_syscall_not_entered(dcontext);
+                {
+                    /* lab only: the window arrivals, at powers of two */
+                    static volatile int lab_win;
+                    int n = __sync_add_and_fetch(&lab_win, 1);
+                    if ((n & (n - 1)) == 0) {
+                        char b[80];
+                        int l = snprintf(b, sizeof(b), "@@ window %d sys %d sig %d
+", n,
+                                         dcontext->sys_num, sig);
+                        dynamorio_syscall(SYS_write, 3, 2, b, l);
+                    }
+                }
             }
 #endif
         }
