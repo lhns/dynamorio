@@ -5804,6 +5804,44 @@ change_protection(byte *pc, size_t length, bool writable)
     return true;
 }
 
+/* Changes [start, start + size) to prot.  A range DR took as one region can span
+ * mappings that another thread has since unmapped in part: the kernel then changes
+ * the mappings below the first hole and fails with ENOMEM.  Redo it page by page,
+ * skipping the holes, so that no mapped page keeps the old protection: a page DR
+ * thinks writable but left read-only turns DR's own write fault into the app's
+ * SIGSEGV.  Updates the memory cache for the pages changed.  Returns the first error
+ * other than ENOMEM, else 0.
+ */
+static long
+mprotect_mapped(app_pc start, size_t size, uint prot, bool exists)
+{
+    long res = mprotect_syscall((void *)start, size, prot);
+    app_pc end = start + size;
+    if (res == -ENOMEM) {
+        res = 0;
+        for (app_pc p = start; p < end; p += PAGE_SIZE) {
+            long page_res = mprotect_syscall((void *)p, PAGE_SIZE, prot);
+            if (page_res == 0) {
+#ifndef HAVE_MEMINFO_QUERY
+                if (memcache_initialized()) {
+                    memcache_update_locked(p, p + PAGE_SIZE, osprot_to_memprot(prot),
+                                           -1 /*type unchanged*/, exists);
+                }
+#endif
+            } else if (page_res != -ENOMEM && res == 0)
+                res = page_res;
+        }
+        return res;
+    }
+#ifndef HAVE_MEMINFO_QUERY
+    if (res == 0 && memcache_initialized()) {
+        memcache_update_locked(start, end, osprot_to_memprot(prot), -1 /*type unchanged*/,
+                               exists);
+    }
+#endif
+    return res;
+}
+
 /* make pc's page writable */
 bool
 make_writable(byte *pc, size_t size)
@@ -5827,7 +5865,7 @@ make_writable(byte *pc, size_t size)
         prot |= PROT_WRITE;
 
     ASSERT(start_page == pc && ALIGN_FORWARD(size, PAGE_SIZE) == size);
-    res = mprotect_syscall((void *)start_page, prot_size, prot);
+    res = mprotect_mapped(start_page, prot_size, prot, true /*exists*/);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_writable: pc " PFX " -> " PFX "-" PFX " %d\n",
         pc, start_page, start_page + prot_size, res);
     ASSERT(res == 0);
@@ -5835,15 +5873,6 @@ make_writable(byte *pc, size_t size)
         return false;
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
-
-#ifndef HAVE_MEMINFO_QUERY
-    /* update all_memory_areas list with the protection change */
-    if (memcache_initialized()) {
-        memcache_update_locked(start_page, start_page + prot_size,
-                               osprot_to_memprot(prot), -1 /*type unchanged*/,
-                               true /*exists*/);
-    }
-#endif
     return true;
 }
 
@@ -5925,19 +5954,11 @@ make_unwritable(byte *pc, size_t size)
     /* inc stats before making unwritable, in case messing w/ data segment */
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
-    DEBUG_DECLARE(long res =) mprotect_syscall((void *)start_page, prot_size, prot);
+    DEBUG_DECLARE(long res =)
+    mprotect_mapped(start_page, prot_size, prot, false /*!exists*/);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_unwritable: pc " PFX " -> " PFX "-" PFX "\n",
         pc, start_page, start_page + prot_size);
     ASSERT(res == 0);
-
-#ifndef HAVE_MEMINFO_QUERY
-    /* update all_memory_areas list with the protection change */
-    if (memcache_initialized()) {
-        memcache_update_locked(start_page, start_page + prot_size,
-                               osprot_to_memprot(prot), -1 /*type unchanged*/,
-                               false /*!exists*/);
-    }
-#endif
 }
 
 /****************************************************************************/
