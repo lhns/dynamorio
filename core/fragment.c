@@ -2523,7 +2523,6 @@ fragment_recreate_with_linkstubs(dcontext_t *dcontext, fragment_t *f_src)
  * Callers should use fragment_delete() instead of this routine, unless they
  * obtained their fragment_t from fragment_recreate_with_linkstubs().
  */
-void
 /* LAB ONLY: ring of fragment frees, and a thread's flushtime, for vm_list_overlaps()'s
  * chain check.
  */
