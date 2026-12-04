@@ -2513,9 +2513,9 @@ os_tls_init(void)
      * the private libraries' static TLS and TCB out in, so that the one %fs base,
      * DR_TLS_SEG_OFFSET below DR's TLS, is also their thread pointer.
      */
-    byte *segment = heap_mmap(privload_tls_size() + PAGE_SIZE,
-                              MEMPROT_READ | MEMPROT_WRITE,
-                              VMM_SPECIAL_MMAP | VMM_PER_THREAD) +
+    byte *segment = (byte *)heap_mmap(privload_tls_size() + PAGE_SIZE,
+                                      MEMPROT_READ | MEMPROT_WRITE,
+                                      VMM_SPECIAL_MMAP | VMM_PER_THREAD) +
         privload_tls_size();
     ASSERT_MESSAGE(CHKLVL_ASSERTS, "tls segment should not be NULL",
                    segment != (byte *)privload_tls_size());
