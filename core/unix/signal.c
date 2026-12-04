@@ -1548,11 +1548,15 @@ signal_app_delivery_pending(dcontext_t *dcontext)
     return false;
 }
 
-/* For os_restart_interrupted_syscall(), which runs the syscall again itself.  A
- * pending signal that kept the syscall's context for its own restart (i#1145) would
- * otherwise, when handled later, put the thread back into that syscall with the
- * registers of then, wherever the thread has got to: a wait4 ran again for a child
- * already reaped and returned ECHILD from inside posix_spawn.
+/* A pending signal's restart frame (i#1145, use_sigcontext) holds the registers of
+ * the syscall it interrupted, and is right only while the thread is still at that
+ * syscall's return.  Once the thread runs on (it starts another syscall, another
+ * signal is delivered first, or os_restart_interrupted_syscall() runs the syscall
+ * again itself) the signal, when delivered later, would put the thread back into that
+ * syscall with the registers of then, wherever it has got to: a wait4 ran again for a
+ * child already reaped and returned ECHILD from inside posix_spawn; an ignored
+ * SIGCHLD that arrived in a read, kept pending past the next posix_spawn, sent the
+ * thread back into that read inside it.
  */
 /* Lab only: what a signal delivered after a vfork's return will restore. */
 void
@@ -1606,6 +1610,8 @@ void
 signal_forget_syscall_restart(dcontext_t *dcontext)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info == NULL || info->num_pending == 0)
+        return;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         for (sigpending_t *p = info->sigpending[sig]; p != NULL; p = p->next)
             p->use_sigcontext = false;
@@ -7968,6 +7974,11 @@ receive_pending_signal(dcontext_t *dcontext)
             info->sigpending[sig] = temp->next;
             special_heap_free(info->sigheap, temp);
             info->num_pending--;
+            /* The thread has left the interrupted syscall: for the handler, or for
+             * where the default action sent it.
+             */
+            if (executing)
+                signal_forget_syscall_restart(dcontext);
 
             /* only one signal at a time! */
             if (executing) {
