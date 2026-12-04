@@ -5784,7 +5784,7 @@ set_protection(byte *pc, size_t length, uint prot /*MEMPROT_*/)
  * whose SIGSEGV is passed to the app.
  */
 typedef struct {
-    int seq, tid, kind;
+    int seq, tid, kind, res;
     byte *s;
     size_t n;
 } lab_prot_t;
@@ -5792,7 +5792,7 @@ typedef struct {
 static lab_prot_t lab_prot[LAB_PROT_N];
 static volatile int lab_prot_idx;
 void
-lab_prot_note(int kind, byte *s, size_t n)
+lab_prot_note_res(int kind, byte *s, size_t n, int res)
 {
     int i = atomic_add_exchange_int(&lab_prot_idx, 1);
     lab_prot_t *e = &lab_prot[i & (LAB_PROT_N - 1)];
@@ -5801,7 +5801,13 @@ lab_prot_note(int kind, byte *s, size_t n)
     e->kind = kind;
     e->s = s;
     e->n = n;
+    e->res = res;
     e->seq = i;
+}
+void
+lab_prot_note(int kind, byte *s, size_t n)
+{
+    lab_prot_note_res(kind, s, n, 0);
 }
 void
 lab_prot_dump(byte *addr)
@@ -5811,13 +5817,13 @@ lab_prot_dump(byte *addr)
     uint prot = 0;
     bool ok = get_memory_info_from_os(p, NULL, NULL, &prot);
     print_file(STDERR, "LABJ page " PFX " os prot %d(%d) now seq %d\n", p, prot, ok, end);
-    for (int i = end; i > end - LAB_PROT_N && i > 0 && shown < 40; i--) {
+    for (int i = end; i > end - LAB_PROT_N && i > 0 && shown < 150; i--) {
         lab_prot_t *e = &lab_prot[i & (LAB_PROT_N - 1)];
-        if (e->seq != i || e->s >= p + PAGE_SIZE || e->s + e->n <= p)
+        if (e->seq != i || e->s >= p + 0x400000 || e->s + e->n <= p - 0x400000)
             continue;
         shown++;
-        print_file(STDERR, "LABJ  seq %d tid %d %c " PFX "-" PFX "\n", e->seq, e->tid,
-                   (char)e->kind, e->s, e->s + e->n);
+        print_file(STDERR, "LABJ  seq %d tid %d %c " PFX "-" PFX " res %d\n", e->seq,
+                   e->tid, (char)e->kind, e->s, e->s + e->n, e->res);
     }
 }
 
@@ -5855,7 +5861,7 @@ make_writable(byte *pc, size_t size)
 
     ASSERT(start_page == pc && ALIGN_FORWARD(size, PAGE_SIZE) == size);
     res = mprotect_syscall((void *)start_page, prot_size, prot);
-    lab_prot_note('W', start_page, prot_size);
+    lab_prot_note_res('W', start_page, prot_size, (int)res);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_writable: pc " PFX " -> " PFX "-" PFX " %d\n",
         pc, start_page, start_page + prot_size, res);
     ASSERT(res == 0);
@@ -5894,7 +5900,7 @@ change_protection_known(byte *pc, size_t size, bool writable, uint rx_memprot)
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
     res = mprotect_syscall((void *)pc, size, prot);
-    lab_prot_note(writable ? 'w' : 'u', pc, size);
+    lab_prot_note_res(writable ? 'w' : 'u', pc, size, (int)res);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "change_protection_known: " PFX "-" PFX " %d => %d\n",
         pc, pc + size, prot, res);
     ASSERT(res == 0);
@@ -5954,8 +5960,8 @@ make_unwritable(byte *pc, size_t size)
     /* inc stats before making unwritable, in case messing w/ data segment */
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
-    DEBUG_DECLARE(long res =) mprotect_syscall((void *)start_page, prot_size, prot);
-    lab_prot_note('U', start_page, prot_size);
+    long res = mprotect_syscall((void *)start_page, prot_size, prot);
+    lab_prot_note_res('U', start_page, prot_size, (int)res);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_unwritable: pc " PFX " -> " PFX "-" PFX "\n",
         pc, start_page, start_page + prot_size);
     ASSERT(res == 0);
