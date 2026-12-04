@@ -289,6 +289,14 @@ static bool multiple_handlers_present; /* Accessed using atomics, not the lock. 
 
 /**** function prototypes ***********************************************/
 
+/* LAB-ONLY: every thread's state, found from gdb (the .debug file) on a hang. */
+dcontext_t *lab_dc[256];
+thread_sig_info_t *lab_info[256];
+int lab_tid[256];
+int lab_n;
+unsigned int lab_enter[65];
+
+
 /* in x86.asm */
 void
 main_signal_handler(int sig, kernel_siginfo_t *siginfo, kernel_ucontext_t *ucxt);
@@ -678,6 +686,7 @@ kernel_requeue(int sig, kernel_siginfo_t *si)
 static void
 kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
 {
+    /* LAB-ONLY counters below */
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         /* One unblocked when it came (a mask-changing syscall, i#4998) is to be delivered
          * as it is, not sent back to the kernel.
@@ -710,8 +719,11 @@ kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
         sigpending_t *p;
         while ((p = info->sigpending[sig]) != NULL) {
             info->sigpending[sig] = p->next;
-            if (sig_is_real_time(sig) || (first && !kernel_has))
+            if (sig_is_real_time(sig) || (first && !kernel_has)) {
                 kernel_requeue(sig, &p->rt_frame.info);
+                info->lab_trans_requeue[sig]++;
+            } else
+                info->lab_trans_drop[sig]++;
             first = false;
             special_heap_free(info->sigheap, p);
             info->num_pending--;
@@ -925,6 +937,14 @@ signal_thread_init(dcontext_t *dcontext, void *os_data)
 {
     thread_sig_info_t *info =
         HEAP_TYPE_ALLOC(dcontext, thread_sig_info_t, ACCT_OTHER, PROTECTED);
+    {
+        int n = __atomic_fetch_add(&lab_n, 1, __ATOMIC_SEQ_CST);
+        if (n < 256) {
+            lab_dc[n] = dcontext;
+            lab_info[n] = info;
+            lab_tid[n] = get_sys_thread_id();
+        }
+    }
     size_t pend_unit_size = sizeof(sigpending_t) +
         /* include alignment for xsave on xstate */
         signal_frame_extra_size(true)
@@ -5485,9 +5505,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
         STATS_INC(num_signals_dropped);
         SYSLOG_INTERNAL_WARNING_ONCE("dropping nested/exit-time signal");
+        info->lab_drop_nested[sig]++;
         return;
     }
     ostd->processing_signal++; /* no need for atomicity: thread-private */
+    info->lab_recv[sig]++;
 
     /* First, check whether blocked, before we restore for sigsuspend (i#1340). */
     if (kernel_sigismember(&info->app_sigblocked, sig))
@@ -5505,6 +5527,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         LOG(THREAD, LOG_ASYNCH, 3,
             "record_pending_signal (%d at pc " PFX "): action is SIG_IGN!\n", sig, pc);
         ostd->processing_signal--;
+        info->lab_drop_ign[sig]++;
         return;
     } else if (blocked) {
         /* Signal is blocked by app, so just record it, don't receive now. */
@@ -5935,6 +5958,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 
             pend->next = info->sigpending[sig];
             info->sigpending[sig] = pend;
+            info->lab_rec[sig]++;
             pend->unblocked_at_receipt = !blocked && !reroute;
 
             /* XXX: note that for asynchronous signals we don't need to
@@ -5986,6 +6010,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              */
             LOG(THREAD, LOG_ASYNCH, 3,
                 "\tnon-rt signal already in queue, ignoring this one!\n");
+            info->lab_ignored_dup[sig]++;
         }
 
         if (!blocked && dcontext->signals_pending == 0)
@@ -6390,6 +6415,8 @@ main_signal_handler_C(byte *xsp)
 #endif
 
     dcontext_t *dcontext = get_thread_private_dcontext();
+    if (sig > 0 && sig <= 64)
+        __atomic_add_fetch(&lab_enter[sig], 1, __ATOMIC_SEQ_CST);
 
 #if defined(MACOS) && !defined(AARCH64)
 #    ifdef X64
@@ -8333,6 +8360,7 @@ receive_pending_signal(dcontext_t *dcontext)
                         info->sigpending[sig] = temp->next;
                         special_heap_free(info->sigheap, temp);
                         info->num_pending--;
+                        info->lab_reroute[sig]++;
                         continue;
                     }
                     LOG(THREAD, LOG_ASYNCH, 3, "\tsignal %d is blocked!\n", sig);
@@ -8346,6 +8374,7 @@ receive_pending_signal(dcontext_t *dcontext)
                  */
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
+                info->lab_deliv[sig]++;
                 temp = info->sigpending[sig];
                 info->sigpending[sig] = temp->next;
                 special_heap_free(info->sigheap, temp);

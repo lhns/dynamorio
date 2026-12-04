@@ -472,6 +472,11 @@ typedef struct _thread_sig_info_t {
     sigpending_t *sigpending[SIGARRAY_SIZE];
     /* count of pending signals */
     int num_pending;
+    /* LAB-ONLY diagnostics: per-signal counts, read with gdb on a hang. */
+    unsigned int lab_recv[SIGARRAY_SIZE], lab_drop_nested[SIGARRAY_SIZE],
+        lab_drop_ign[SIGARRAY_SIZE], lab_rec[SIGARRAY_SIZE], lab_deliv[SIGARRAY_SIZE],
+        lab_reroute[SIGARRAY_SIZE], lab_trans_requeue[SIGARRAY_SIZE],
+        lab_trans_drop[SIGARRAY_SIZE], lab_ignored_dup[SIGARRAY_SIZE];
     /* are the pending still on one special heap unit? */
     bool multiple_pending_units;
     /* "lock" to prevent interrupting signal from messing up sigpending array */
