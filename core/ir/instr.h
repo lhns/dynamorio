@@ -832,9 +832,9 @@ enum { /* XXX: vs RAW_OPCODE_* enum */
 /* For Windows, we piggyback on native TLS via gs for x64 and fs for x86.
  * For Linux, we steal a segment register, and so use fs for x86 (where
  * pthreads uses gs) and gs for x64 (where pthreads uses fs) (presumably
- * to avoid conflicts w/ wine).
+ * to avoid conflicts w/ wine).  SINGLE_SEGMENT_TLS uses fs everywhere.
  */
-#    ifdef X64
+#    if defined(X64) && !defined(SINGLE_SEGMENT_TLS)
        TLS_SEG_OPCODE = GS_SEG_OPCODE,
 #    else
        TLS_SEG_OPCODE = FS_SEG_OPCODE,
