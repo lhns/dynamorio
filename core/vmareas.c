@@ -42,6 +42,7 @@
 
 /* all of this for selfmod handling */
 #include "fragment.h"
+#include "monitor.h"
 #include "instr.h"
 #include "decode.h"
 #include "decode_fast.h"
@@ -8862,6 +8863,67 @@ vm_area_destroy_list(dcontext_t *dcontext, void *vmlist)
 }
 
 bool
+vm_list_contains(void *vmlist, void *entry)
+{
+    fragment_t *e;
+    for (e = (fragment_t *)vmlist; e != NULL; e = FRAG_ALSO(e)) {
+        if (e == (fragment_t *)entry)
+            return true;
+    }
+    return false;
+}
+
+/* Returns the thread whose trace in progress has entry on one of its area lists, or NULL.
+ * Caller holds thread_initexit_lock, as a flusher does.
+ */
+static dcontext_t *
+trace_owner_of_entry(fragment_t *entry)
+{
+    thread_record_t **threads;
+    int num, i;
+    dcontext_t *owner = NULL;
+    get_list_of_threads(&threads, &num);
+    for (i = 0; i < num && owner == NULL; i++) {
+        dcontext_t *dc = threads[i]->dcontext;
+        if (dc != NULL && is_building_trace(dc) && trace_lists_hold(dc, entry))
+            owner = dc;
+    }
+    global_heap_free(threads, num * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
+    return owner;
+}
+
+/* A flush squashes each thread's trace in progress whose area list overlaps the flush
+ * region (flush_fragments_thread_unlink()), but an area can grow into the region after
+ * that check: threads not linking (e.g., at a syscall) still add and merge areas.  The
+ * walk of such an area then meets the trace's multi-init entries.  Removing one there
+ * frees it and the rest of its also chain under the builder, whose list still points at
+ * them: its next abort or emit frees or reuses them again.  So squash each such trace
+ * before walking the area.  Its builder is synched with this flush, as for the squash
+ * above.  Nothing on the list has been processed yet, so after each abort, which can
+ * remove other entries from the list too, scan again from the head; each abort ends one
+ * trace, so this terminates.
+ */
+static void
+squash_traces_on_fraglist(vm_area_t *area)
+{
+    fragment_t *entry, *next;
+    for (entry = area->custom.frags; entry != NULL; entry = next) {
+        next = FRAG_NEXT(entry);
+        if (FRAG_MULTI_INIT(entry)) {
+            dcontext_t *owner = trace_owner_of_entry(entry);
+            if (owner != NULL) {
+                LOG(GLOBAL, LOG_FRAGMENT | LOG_VMAREAS, 2,
+                    "\tsquashing trace of thread " TIDFMT " grown into the flush\n",
+                    owner->owning_thread);
+                STATS_INC(num_flush_late_trace_squash);
+                trace_abort(owner);
+                next = area->custom.frags;
+            }
+        }
+    }
+}
+
+bool
 vm_list_overlaps(dcontext_t *dcontext, void *vmlist, app_pc start, app_pc end)
 {
     vm_area_vector_t *v = GET_VECTOR(dcontext, ((fragment_t *)vmlist)->flags);
@@ -9515,6 +9577,7 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
             DOCHECK(CHKLVL_DEFAULT,
                     { vm_area_check_clean_fraglist(&data->areas.buf[i]); });
             ASSERT(!TESTANY(FRAG_COARSE_GRAIN, data->areas.buf[i].frag_flags));
+            squash_traces_on_fraglist(&data->areas.buf[i]);
             for (entry = data->areas.buf[i].custom.frags; entry != NULL; entry = next) {
                 fragment_t *f = FRAG_FRAG(entry);
                 next = FRAG_NEXT(entry);
