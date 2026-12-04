@@ -479,6 +479,35 @@ init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc);
 void
 signal_set_mask(dcontext_t *dcontext, kernel_sigset_t *sigset);
 
+/* Applies the kernel's mask again after a change that affects it (a signalfd). */
+void
+signal_kernel_mask_resync(dcontext_t *dcontext);
+
+/* The kernel's mask for an execve: exactly the app's, which the new image inherits;
+ * signal_exec_failed() restores it.
+ */
+void
+signal_exec_pre(dcontext_t *dcontext);
+void
+signal_exec_failed(dcontext_t *dcontext);
+
+/* Signals the app blocks that are pending in DR (not in the kernel) for this thread:
+ * for sigtimedwait, which takes one in set (returns its number, with its siginfo in
+ * *out, or 0), and for sigpending.
+ */
+int
+signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t *out);
+void
+signal_dr_held_pending(dcontext_t *dcontext, kernel_sigset_t *set);
+
+#ifdef LINUX
+/* Whether a signalfd request is served by our pipe emulation (it has a signal the
+ * kernel cannot hold for the app), not by the kernel.
+ */
+bool
+signalfd_uses_pipe(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t sizemask);
+#endif
+
 void
 os_terminate_via_signal(dcontext_t *dcontext, terminate_flags_t flags, int sig);
 
