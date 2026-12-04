@@ -476,6 +476,10 @@ typedef struct _thread_sig_info_t {
     /* "lock" to prevent interrupting signal from messing up sigpending array */
     bool accessing_sigpending;
     bool nested_pending_ok;
+    /* What receive_pending_signal() blocked in the kernel while it runs. */
+    kernel_sigset_t receive_blocked;
+    /* What record_pending_signal() blocked in the kernel near max_pending_signals. */
+    kernel_sigset_t overflow_blocked;
 
     /* This thread's application signal mask: the set of blocked signals.
      * We need to keep this in sync with the thread-group-shared
