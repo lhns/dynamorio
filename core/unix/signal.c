@@ -5231,6 +5231,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     bool at_auto_restart_syscall = false;
     int syslen = 0;
     reg_t orig_retval_reg = sc->SC_RETURN_REG;
+    byte *diag_pc0 = (byte *)sc->SC_XIP;
     sigpending_t *pend;
     fragment_t *f = NULL;
     fragment_t wrapper;
@@ -5737,6 +5738,14 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                      * between.
                      */
                     info->sigpending[sig]->use_sigcontext = true;
+                    print_file(STDERR,
+                               "@@P tid %d owner %d sig %d sys %d blocked %d pc0 " PFX
+                               " restart pc " PFX " sp " PFX " r12 " PFX " rbp " PFX
+                               " rax " PFX "\n",
+                               get_sys_thread_id(), dcontext->owning_thread, sig,
+                               dcontext->sys_num, blocked, diag_pc0, sc_pend->SC_XIP,
+                               sc_pend->SC_XSP, sc_pend->r12, sc_pend->SC_XBP,
+                               sc_pend->SC_XAX);
                 }
             }
 
@@ -6928,6 +6937,9 @@ execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
     copy_frame_to_stack(dcontext, info, sig, frame, xsp, true /*pending*/);
     /* now point at the app's frame */
     sc = get_sigcontext_from_app_frame(info, sig, (void *)xsp);
+    if (info->sigpending[sig] != NULL && info->sigpending[sig]->use_sigcontext &&
+        info->diag_armed <= 0)
+        info->diag_armed = 1;
     diag_delivery(dcontext, info, sig, sc, "dispatch", info->sigpending[sig] == NULL ? -1 : info->sigpending[sig]->use_sigcontext);
 
     ASSERT(info->sighand->action[sig] != NULL);
