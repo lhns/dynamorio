@@ -6553,8 +6553,7 @@ main_signal_handler_C(byte *xsp)
             print_file(STDERR,
                        "LABJ SEGV to app: tid %d pc " PFX " target " PFX " write %d "
                        "si_code %d si_addr " PFX " in_fcache %d exec_writable %d "
-                       "exited %d threads %d
-",
+                       "exited %d threads %d\n",
                        get_sys_thread_id(), pc, target, is_write, siginfo->si_code,
                        siginfo->si_addr,
                        safe_is_in_fcache(dcontext, pc, (byte *)sc->SC_XSP),
