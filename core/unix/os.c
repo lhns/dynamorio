@@ -3105,8 +3105,18 @@ os_new_thread_inited(void *clone_record)
  * waits until it holds none (vfork_child_kill_gate()).
  */
 #    define VFORK_WATCH_SLOTS 8
+/* A watched child's lock count and whether it is acquiring one, in one word so that a
+ * single atomic add changes both: the count shifted up by one, the flag in bit 0.
+ */
+#    define VFORK_HELD(w) ((w) >> 1)
+#    define VFORK_HELD_ONE 2
+#    define VFORK_ACQUIRING 1
 typedef struct {
     byte *volatile dstack;
+    /* VFORK_HELD() of it: the locks the child holds, counting one it is about to take
+     * from vfork_child_lock_note()'s add on.  VFORK_ACQUIRING: that one is not taken
+     * yet (vfork_watch_end() takes it off).
+     */
     volatile int held;
     /* It went into DR's own exit, which unlocks off its dstack: the count is void. */
     volatile int exiting;
@@ -3116,10 +3126,6 @@ typedef struct {
     volatile int stop;
     /* The child waits for its death, holding no lock (vfork_child_stopped()). */
     volatile int parked;
-    /* The child is in vfork_child_lock_note() for an acquire: held counts the lock it is
-     * about to take, which it does not hold yet.
-     */
-    volatile int acquiring;
 } vfork_watch_t;
 DECLARE_NEVERPROT_VAR(volatile int vfork_children_watched, 0);
 DECLARE_NEVERPROT_VAR(static vfork_watch_t vfork_watch[VFORK_WATCH_SLOTS], { { 0 } });
@@ -3171,31 +3177,29 @@ vfork_child_lock_note(int delta)
     if (i < 0)
         return;
     if (delta < 0) {
-        vfork_watch[i].held += delta;
+        /* Only the child writes held while it runs. */
+        vfork_watch[i].held += delta * VFORK_HELD_ONE;
         return;
     }
     while (true) {
-        /* A death from here until acquiring is cleared leaves held one too high: the
-         * lock is not taken yet (vfork_watch_end() takes it off).
-         */
-        vfork_watch[i].acquiring = 1;
-        /* A full barrier between raising held and reading stop, paired with
+        /* The count and the acquiring flag go up in one atomic add, so a death at any
+         * point counts exactly the locks taken: before the add, the old count; after
+         * it, the new count less the flagged one (vfork_watch_end()).  The add is also
+         * the full barrier between raising held and reading stop, paired with
          * vfork_child_kill_gate()'s between setting stop and reading held.
          */
-        ATOMIC_ADD(int, vfork_watch[i].held, delta);
-        if (!vfork_watch[i].stop || vfork_watch[i].held > delta) {
-            /* From here held counts the lock, taken after we return.  Safe for the
-             * kill: if stop was clear the gate has not set it yet, so it will read held
-             * of at least 1 and wait; if we hold another, it waits for that one too.
+        ATOMIC_ADD(int, vfork_watch[i].held, delta * VFORK_HELD_ONE + VFORK_ACQUIRING);
+        if (!vfork_watch[i].stop || VFORK_HELD(vfork_watch[i].held) > delta) {
+            /* From here held counts the lock, taken after we return: a death before
+             * the take ends the process as one holding it.  Safe for the kill: if stop
+             * was clear the gate has not set it yet, so it will read held of at least 1
+             * and wait; if we hold another, it waits for that one too.
              */
-            vfork_watch[i].acquiring = 0;
+            ATOMIC_ADD(int, vfork_watch[i].held, -VFORK_ACQUIRING);
             return;
         }
-        /* held drops before acquiring does: in between it reads one too low, 0 less
-         * 1, which vfork_watch_end() takes as 0.  Parked, held no longer counts it.
-         */
-        ATOMIC_ADD(int, vfork_watch[i].held, -delta);
-        vfork_watch[i].acquiring = 0;
+        /* Undone in one add as well.  Parked, held no longer counts it. */
+        ATOMIC_ADD(int, vfork_watch[i].held, -(delta * VFORK_HELD_ONE + VFORK_ACQUIRING));
         vfork_child_stopped(i);
     }
 }
@@ -3230,7 +3234,7 @@ vfork_child_kill_gate(thread_id_t target)
          */
         atomic_exchange_int(&vfork_watch[i].stop, 1);
         while (vfork_watch[i].dstack == top && !vfork_watch[i].parked &&
-               (vfork_watch[i].held > 0 || vfork_watch[i].exiting) &&
+               (VFORK_HELD(vfork_watch[i].held) > 0 || vfork_watch[i].exiting) &&
                query_time_millis() < deadline)
             os_thread_yield();
         return;
@@ -3260,7 +3264,7 @@ vfork_child_exiting(void)
      * exit to finish, or the child waits here for its death.
      */
     atomic_exchange_int(&vfork_watch[i].exiting, 1);
-    if (vfork_watch[i].stop && vfork_watch[i].held == 0)
+    if (vfork_watch[i].stop && VFORK_HELD(vfork_watch[i].held) == 0)
         vfork_child_stopped(i);
 }
 
@@ -3273,12 +3277,11 @@ vfork_watch_begin(byte *dstack, int held)
         if (vfork_watch[i].dstack == NULL &&
             atomic_compare_exchange_ptr((ptr_uint_t *)&vfork_watch[i].dstack, 0,
                                         (ptr_uint_t)dstack)) {
-            vfork_watch[i].held = held;
+            vfork_watch[i].held = held * VFORK_HELD_ONE;
             vfork_watch[i].exiting = 0;
             vfork_watch[i].tid = 0;
             vfork_watch[i].stop = 0;
             vfork_watch[i].parked = 0;
-            vfork_watch[i].acquiring = 0;
             ATOMIC_INC(int, vfork_children_watched);
             return i;
         }
@@ -3306,9 +3309,8 @@ static int
 vfork_watch_end(int slot)
 {
     /* A child that died in vfork_child_lock_note() had not taken the lock it noted. */
-    int held = vfork_watch[slot].exiting
-        ? 0
-        : vfork_watch[slot].held - vfork_watch[slot].acquiring;
+    int w = vfork_watch[slot].held;
+    int held = vfork_watch[slot].exiting ? 0 : VFORK_HELD(w) - (w & VFORK_ACQUIRING);
     if (held < 0)
         held = 0;
     ATOMIC_DEC(int, vfork_children_watched);
