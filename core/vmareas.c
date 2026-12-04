@@ -8834,6 +8834,34 @@ exec_area_bounds_match(dcontext_t *dcontext, thread_data_t *data)
  * Caller can make an atomic no-fail region by holding f's vm area lock
  * and the change_linking_lock and passing true for have_locks.
  */
+/* LAB ONLY: a list under construction (trace or block, multi-init entries) must hold only
+ * live multi-init entries its owner allocated; report the first that is not, with the
+ * address's recent frees.  Caller holds the areas lock.
+ */
+static void
+vmp_check_tlist(void *l, uint owner, int where)
+{
+    fragment_t *e;
+    int i = 0;
+    if (DYNAMO_OPTION(lab_poison) != 1 || l == NULL || !FRAG_MULTI_INIT((fragment_t *)l))
+        return;
+    for (e = (fragment_t *)l; e != NULL; e = FRAG_ALSO(e), i++) {
+        multi_entry_t *m = (multi_entry_t *)e;
+        VMP_CHK(e, "tlist", where * 100 + i);
+        if (!FRAG_MULTI_INIT(e) || m->vmp_owner != owner ||
+            (m->also_vmarea != NULL && (ptr_uint_t)m->also_vmarea < 0x10000)) {
+            print_file(STDERR,
+                       "VMPTLIST %d: entry %d " PFX " of thread %d: flags 0x%x owner %d aseq %d"
+                       " pc " PFX " also " PFX " head " PFX " now tid %d seq %d\n",
+                       where, i, e, (int)owner, e->flags, (int)m->vmp_owner,
+                       (int)m->vmp_aseq, m->pc, m->also_vmarea, l, d_r_get_thread_id(),
+                       vmp_seq);
+            vmp_ring_dump(e);
+            __builtin_trap();
+        }
+    }
+}
+
 bool
 vm_area_add_to_list(dcontext_t *dcontext, app_pc tag, void **vmlist, uint list_flags,
                     fragment_t *f, bool have_locks)
@@ -8949,6 +8977,7 @@ vm_area_add_to_list(dcontext_t *dcontext, app_pc tag, void **vmlist, uint list_f
     DOLOG(6, LOG_VMAREAS, { print_frag_arealist(dcontext, (fragment_t *)*vmlist); });
     DOLOG(7, LOG_VMAREAS, { print_fraglists(dcontext); });
 vm_area_add_to_list_done:
+    vmp_check_tlist(*vmlist, (uint)d_r_get_thread_id(), 1);
     if (lock) {
         if (src_data != tgt_data)
             SHARED_VECTOR_RWLOCK(&tgt_data->areas, write, unlock);
@@ -9061,6 +9090,8 @@ vm_list_overlaps(dcontext_t *dcontext, void *vmlist, app_pc start, app_pc end)
     if (v == NULL)
         return false;
     SHARED_VECTOR_RWLOCK(v, read, lock);
+    if (dcontext != GLOBAL_DCONTEXT)
+        vmp_check_tlist(vmlist, (uint)dcontext->owning_thread, 2);
     for (entry = vmlist; entry != NULL; entry = FRAG_ALSO(entry)) {
         ok = lookup_addr(v, FRAG_PC(entry), &area);
         if (!ok)
