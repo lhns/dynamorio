@@ -6797,7 +6797,7 @@ os_syscall_may_block(dcontext_t *dcontext)
     case SYS_flock: return true;
     case SYS_fcntl: {
         int cmd = (int)sys_param(dcontext, 1);
-        return cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+        return cmd == F_SETLKW || cmd == 38 /*F_OFD_SETLKW*/;
     }
     case SYS_read:
     case SYS_readv:
@@ -6835,7 +6835,7 @@ os_syscall_not_entered(dcontext_t *dcontext)
         break;
     }
     if (rem != NULL)
-        d_r_safe_write_ex(rem, sizeof(req), &req, NULL);
+        safe_write_ex(rem, sizeof(req), &req, NULL);
 }
 
 /* From pre_system_call(): a new syscall, or the restart of one. */

@@ -5479,8 +5479,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 sig_full_cxt_t sc_full;
                 priv_mcontext_t *mc = get_mcontext(dcontext);
                 LOG(THREAD, LOG_ASYNCH, 2,
-                    "Signal %d before syscall %d entered (pc " PFX "): ending it
-", sig,
+                    "Signal %d before syscall %d entered (pc " PFX "): ending it\n", sig,
                     dcontext->sys_num, pc);
                 sig_full_initialize(&sc_full, ucxt);
                 mcontext_to_sigcontext(&sc_full, mc, DR_MC_ALL);
