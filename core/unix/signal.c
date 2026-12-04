@@ -5628,10 +5628,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     info->sigpending[sig]->next != NULL) {
                     ASSERT(info->sigpending[sig]->next->next == NULL);
                     /* keep the oldest, replace newer w/ brand-new one, for
-                     * more spread-out alarms
+                     * more spread-out alarms; but keep a restart frame (i#1145),
+                     * which belongs to the syscall, not to the entry: dropping it
+                     * would end that syscall with EINTR.
                      */
                     sigpending_t *temp = info->sigpending[sig];
-                    info->sigpending[sig] = temp->next;
+                    if (temp->use_sigcontext) {
+                        temp = temp->next;
+                        info->sigpending[sig]->next = NULL;
+                    } else
+                        info->sigpending[sig] = temp->next;
                     special_heap_free(info->sigheap, temp);
                     info->num_pending--;
                     LOG(THREAD, LOG_ASYNCH, 2, "3rd pending alarm %d => dropping 2nd\n",
