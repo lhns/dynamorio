@@ -2528,10 +2528,12 @@ fragment_recreate_with_linkstubs(dcontext_t *dcontext, fragment_t *f_src)
  */
 typedef struct {
     void *f, *who;
-    uint tid, ft;
+    uint tid, ft, where, dct;
 } vmp_fring_t;
 static vmp_fring_t vmp_fring[0x10000];
 static volatile uint vmp_fring_idx;
+/* LAB ONLY: which deletion path the thread is in (1 pending, 2 pending listed, 3 lazy) */
+uint vmp_where[0x10000];
 void
 vmp_fring_dump(void *f)
 {
@@ -2541,8 +2543,10 @@ vmp_fring_dump(void *f)
         if (r->f != f)
             continue;
         found++;
-        print_file(STDERR, "VMPFRING F " PFX " freed by tid %d flushtime %d who " PFX "\n",
-                   f, (int)r->tid, (int)r->ft, r->who);
+        print_file(STDERR,
+                   "VMPFRING F " PFX " freed by tid %d flushtime %d who " PFX
+                   " where %d for tid %d\n",
+                   f, (int)r->tid, (int)r->ft, r->who, (int)r->where, (int)r->dct);
     }
 }
 uint
@@ -2561,6 +2565,9 @@ fragment_free(dcontext_t *dcontext, fragment_t *f)
         vmp_fring[vi].who = __builtin_return_address(0);
         vmp_fring[vi].tid = (uint)d_r_get_thread_id();
         vmp_fring[vi].ft = flushtime_global;
+        vmp_fring[vi].where = vmp_where[(uint)d_r_get_thread_id() & 0xffff];
+        vmp_where[(uint)d_r_get_thread_id() & 0xffff] = 0;
+        vmp_fring[vi].dct = dcontext == GLOBAL_DCONTEXT ? 0 : (uint)dcontext->owning_thread;
     }
 
     dcontext_t *alloc_dc = FRAGMENT_ALLOC_DC(dcontext, f->flags);

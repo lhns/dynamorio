@@ -9643,6 +9643,27 @@ add_to_lazy_deletion_list(dcontext_t *dcontext, fragment_t *f)
     }
 }
 
+/* LAB ONLY: a deletion path is about to free f; report if it is dcontext's last
+ * fragment, which link.c's last_exit_deleted() would then read freed.
+ */
+static void
+vmp_self_free(dcontext_t *dcontext, fragment_t *f, uint where)
+{
+    extern uint vmp_where[];
+    extern uint vmp_flushtime(dcontext_t * dc);
+    if (DYNAMO_OPTION(lab_poison) != 1)
+        return;
+    vmp_where[(uint)d_r_get_thread_id() & 0xffff] = where;
+    if (dcontext == GLOBAL_DCONTEXT || dcontext->last_fragment != f)
+        return;
+    print_file(STDERR,
+               "VMPSELF where %d tid %d for tid %d F " PFX " flags 0x%x tag " PFX
+               " last_exit fake %d flushtime %d global %d\n",
+               where, (int)d_r_get_thread_id(), (int)dcontext->owning_thread, f, f->flags,
+               f->tag, (int)LINKSTUB_FAKE(dcontext->last_exit), (int)vmp_flushtime(dcontext),
+               (int)flushtime_global);
+}
+
 /* frees all fragments on the lazy list with flushtimes less than flushtime
  */
 static void
@@ -9680,6 +9701,7 @@ check_lazy_deletion_list(dcontext_t *dcontext, uint flushtime)
                           RAW_OPCODE_SIGILL;
             });
 #endif
+            vmp_self_free(dcontext, f, 3);
             fragment_delete(dcontext, f,
                             FRAGDEL_NO_OUTPUT | FRAGDEL_NO_UNLINK | FRAGDEL_NO_HTABLE |
                                 FRAGDEL_NO_VMAREA);
@@ -10250,6 +10272,7 @@ check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed, bool liste
             /* do NOT call vm_area_remove_fragment, as it will freak out trying
              * to look up the area this fragment is in
              */
+            vmp_self_free(dcontext, FRAG_FRAG(entry), listed ? 2 : 1);
             fragment_delete(dcontext, FRAG_FRAG(entry),
                             FRAGDEL_NO_OUTPUT | FRAGDEL_NO_UNLINK | FRAGDEL_NO_HTABLE |
                                 FRAGDEL_NO_VMAREA);
