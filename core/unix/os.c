@@ -4361,7 +4361,8 @@ os_thread_suspend(thread_record_t *tr)
 /* For a synch that ends the process.  A thread can enter vfork after
  * os_thread_abandon_in_vfork() found it outside the syscall and before the suspend
  * signal arrives; it then cannot take the signal until its child execs or exits, which
- * can wait for this very exit.  So the wait for it also abandons it once it is in vfork.
+ * can wait for this very exit.  So the wait for it also abandons it once it is in vfork,
+ * or once the kernel no longer has it.
  */
 bool
 os_thread_suspend_or_abandon(thread_record_t *tr, bool *abandoned)
@@ -4414,10 +4415,16 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
          * point.  Xref i#2779.
          */
 #define SUSPEND_DEBUG_TIMEOUT_MS 5000
-#define SUSPEND_VFORK_POLL_MS 10
-        bool poll = abandoned != NULL && ostd->vfork_wait == VFORK_WAITING;
-        if (poll && os_thread_abandon_in_vfork(tr)) {
-            /* Its pending signal is dropped on delivery: see
+#define SUSPEND_EXIT_POLL_MS 10
+        bool poll = abandoned != NULL;
+        if (poll &&
+            ((ostd->vfork_wait == VFORK_WAITING && os_thread_abandon_in_vfork(tr)) ||
+             /* Gone from the kernel with its record kept: a fault once the exit
+              * began ends its thread at once (main_signal_handler_C()), and no
+              * suspend can reach it.
+              */
+             dynamorio_syscall(SYS_tgkill, 3, tr->pid, tr->id, 0) == -ESRCH)) {
+            /* A pending signal of a vfork waiter is dropped on delivery: see
              * os_is_abandoned_vfork_waiter().
              */
             d_r_mutex_lock(&ostd->suspend_lock);
@@ -4427,7 +4434,7 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
             return false;
         }
         if (ksynch_wait(&ostd->suspended, 0,
-                        poll ? SUSPEND_VFORK_POLL_MS : SUSPEND_DEBUG_TIMEOUT_MS) ==
+                        poll ? SUSPEND_EXIT_POLL_MS : SUSPEND_DEBUG_TIMEOUT_MS) ==
                 -ETIMEDOUT &&
             !poll) {
             ASSERT_CURIOSITY(false && "failed to suspend thread in 5s");
