@@ -1025,6 +1025,7 @@ d_r_os_init(void)
      *  enable attach, see os_unmask_suspend_signal_via_ptrace() etc.
      */
     suspend_signum = IF_MACOS_ELSE(SIGFPE, NUDGESIG_SIGNUM);
+    IF_LINUX(suspend_signum = SIGSTKFLT;) /* Lab: a suspend that cannot merge with SIGILL. */
 #ifdef LINUX
     if (!IS_STRING_OPTION_EMPTY(xarch_root)) {
         /* We assume we're under QEMU. */
@@ -4344,6 +4345,8 @@ send_suspend_signal(thread_record_t *tr, pid_t pid, thread_id_t tid)
     kernel_siginfo_t info;
     if (!create_nudge_signal_payload(&info, 0, NUDGE_IS_SUSPEND, 0, 0))
         return false;
+    /* The kernel keeps the sender's si_signo, which is_signal_for_us() checks. */
+    info.si_signo = SUSPEND_SIGNAL;
     ptr_int_t res =
         dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, pid, tid, SUSPEND_SIGNAL, &info);
     return (res >= 0);
