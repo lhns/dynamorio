@@ -7699,6 +7699,30 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
     byte *pc = (byte *)sc->SC_XIP;
 
     LOG(THREAD, LOG_ASYNCH, 3, "execute_default_action for signal %d\n", sig);
+    if (sig == SUSPEND_SIGNAL) {
+        print_file(STDERR,
+                   "LABD tid=%d sig=%d code=%d errno=%d val=%d appblk=%d dispatch=%d "
+                   "forged=%d pc=%p whereami=%d unmasked=%d\n",
+                   get_sys_thread_id(), sig, frame->info.si_code, frame->info.si_errno,
+                   frame->info.si_value.sival_int,
+                   kernel_sigismember(&info->app_sigblocked, sig), from_dispatch, forged,
+                   pc, dcontext->whereami, info->sighand->threads_unmasked[sig]);
+        byte *lsp;
+        GET_STACK_PTR(lsp);
+        ptr_uint_t *lw = (ptr_uint_t *)lsp;
+        byte *drb = get_dynamorio_dll_start();
+        int lk = 0;
+        for (int li = 0; li < 2048 && lk < 24; li++) {
+            ptr_uint_t v;
+            if (!d_r_safe_read(&lw[li], sizeof(v), &v))
+                break;
+            if ((byte *)v >= drb && (byte *)v < get_dynamorio_dll_end()) {
+                print_file(STDERR, "LABS %p\n",
+                           (void *)(v - (ptr_uint_t)drb + 0x71000000));
+                lk++;
+            }
+        }
+    }
 
     /* should only come here for signals we catch, or signal with ONESHOT
      * that didn't sigreturn
