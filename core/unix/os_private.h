@@ -102,6 +102,7 @@
 /* The signal we use to suspend threads.
  * It may equal NUDGESIG_SIGNUM.
  */
+#define SUSPEND_SIGNUM_RT 48
 extern int suspend_signum;
 #define SUSPEND_SIGNAL suspend_signum
 

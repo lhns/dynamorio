@@ -1023,8 +1023,13 @@ d_r_os_init(void)
      * In cases where applications block SIGSTKFLT, the
      * -attach_unmask_suspend_signal option can be invoked which uses ptrace to
      *  enable attach, see os_unmask_suspend_signal_via_ptrace() etc.
+     * On Linux a real-time signal instead: SIGILL does not queue, so a suspend sent
+     * while the thread's own SIGILL (a ud2) is pending was dropped, its send still
+     * succeeding, and the suspender waited for an ack forever.  A real-time signal
+     * queues.  SUSPEND_SIGNUM_RT is away from glibc's and musl's reserved low
+     * real-time signals and from SIGRTMIN+n and SIGRTMAX-n, which runtimes take.
      */
-    suspend_signum = IF_MACOS_ELSE(SIGFPE, NUDGESIG_SIGNUM);
+    suspend_signum = IF_MACOS_ELSE(SIGFPE, IF_LINUX_ELSE(SUSPEND_SIGNUM_RT, NUDGESIG_SIGNUM));
 #ifdef LINUX
     if (!IS_STRING_OPTION_EMPTY(xarch_root)) {
         /* We assume we're under QEMU. */
@@ -4344,8 +4349,15 @@ send_suspend_signal(thread_record_t *tr, pid_t pid, thread_id_t tid)
     kernel_siginfo_t info;
     if (!create_nudge_signal_payload(&info, 0, NUDGE_IS_SUSPEND, 0, 0))
         return false;
-    ptr_int_t res =
-        dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, pid, tid, SUSPEND_SIGNAL, &info);
+    /* The kernel keeps the sender's si_signo, which is_signal_for_us() checks. */
+    info.si_signo = SUSPEND_SIGNAL;
+    ptr_int_t res;
+    /* A queued signal can fail at RLIMIT_SIGPENDING.  A failed suspend is taken as
+     * done by a synch that ignores failures (the exit's), so wait for room instead.
+     */
+    while ((res = dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, pid, tid, SUSPEND_SIGNAL,
+                                    &info)) == -EAGAIN)
+        os_thread_yield();
     return (res >= 0);
 #endif
 }
