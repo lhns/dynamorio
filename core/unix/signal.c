@@ -7183,9 +7183,12 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
         ASSERT_NOT_REACHED();
         return;
     }
-    ASSERT(info->sighand->action[sig] != NULL &&
-           info->sighand->action[sig]->handler != (handler_t)SIG_IGN &&
-           info->sighand->action[sig]->handler != (handler_t)SIG_DFL);
+    /* Natively an ignored signal is dropped when sent.  It reaches a native or
+     * stopped thread when it is DR's suspend signal too, which such a thread keeps
+     * unblocked.
+     */
+    if (info->sighand->action[sig]->handler == (handler_t)SIG_IGN)
+        return;
 
     RSTATS_INC(num_signals);
     RSTATS_INC(num_native_signals);
