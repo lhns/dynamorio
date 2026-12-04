@@ -1525,6 +1525,17 @@ signal_clone_block(dcontext_t *dcontext, void *clone_record)
     record->start_blocked = true;
 }
 
+/* Whether the app ignores sig: SIG_IGN, or SIG_DFL where the default is to ignore. */
+static bool
+app_ignores_signal(thread_sig_info_t *info, int sig)
+{
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    if (act != NULL && act->handler == (handler_t)SIG_IGN)
+        return true;
+    return (act == NULL || act->handler == (handler_t)SIG_DFL) &&
+        default_action[sig] == DEFAULT_IGNORE;
+}
+
 /* Whether a signal the app is to get in this thread is pending: one it handles, or
  * whose default action is not to ignore it.  Natively only such a signal ends a
  * blocking syscall (os_restart_interrupted_syscall()).
@@ -1537,27 +1548,29 @@ signal_app_delivery_pending(dcontext_t *dcontext)
         if (info->sigpending[sig] == NULL ||
             kernel_sigismember(&info->app_sigblocked, sig))
             continue;
-        kernel_sigaction_t *act = info->sighand->action[sig];
-        if (act != NULL && act->handler == (handler_t)SIG_IGN)
-            continue;
-        if ((act == NULL || act->handler == (handler_t)SIG_DFL) &&
-            default_action[sig] == DEFAULT_IGNORE)
+        if (app_ignores_signal(info, sig))
             continue;
         return true;
     }
     return false;
 }
 
-/* For os_restart_interrupted_syscall(), which runs the syscall again itself.  A
- * pending signal that kept the syscall's context for its own restart (i#1145) would
- * otherwise, when handled later, put the thread back into that syscall with the
- * registers of then, wherever the thread has got to: a wait4 ran again for a child
- * already reaped and returned ECHILD from inside posix_spawn.
+/* A pending signal's restart frame (i#1145, use_sigcontext) holds the registers of
+ * the syscall it interrupted, and is right only while the thread is still at that
+ * syscall's return.  Once the thread runs on (it starts another syscall, another
+ * signal is delivered first, or os_restart_interrupted_syscall() runs the syscall
+ * again itself) the signal, when delivered later, would put the thread back into that
+ * syscall with the registers of then, wherever it has got to: a wait4 ran again for a
+ * child already reaped and returned ECHILD from inside posix_spawn; an ignored
+ * SIGCHLD that arrived in a read, kept pending past the next posix_spawn, sent the
+ * thread back into that read inside it.
  */
 void
 signal_forget_syscall_restart(dcontext_t *dcontext)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info == NULL || info->num_pending == 0)
+        return;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         for (sigpending_t *p = info->sigpending[sig]; p != NULL; p = p->next)
             p->use_sigcontext = false;
@@ -5622,10 +5635,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     info->sigpending[sig]->next != NULL) {
                     ASSERT(info->sigpending[sig]->next->next == NULL);
                     /* keep the oldest, replace newer w/ brand-new one, for
-                     * more spread-out alarms
+                     * more spread-out alarms; but keep a restart frame (i#1145),
+                     * which belongs to the syscall, not to the entry: dropping it
+                     * would end that syscall with EINTR.
                      */
                     sigpending_t *temp = info->sigpending[sig];
-                    info->sigpending[sig] = temp->next;
+                    if (temp->use_sigcontext) {
+                        temp = temp->next;
+                        info->sigpending[sig]->next = NULL;
+                    } else
+                        info->sigpending[sig] = temp->next;
                     special_heap_free(info->sigheap, temp);
                     info->num_pending--;
                     LOG(THREAD, LOG_ASYNCH, 2, "3rd pending alarm %d => dropping 2nd\n",
@@ -7849,6 +7868,53 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
     return found;
 }
 
+/* The restart frame (i#1145) belongs to the syscall a signal interrupted, not to the
+ * pending entry that recorded it: in a storm, another entry with no frame, one that
+ * arrived while the thread was in DR, can come first.  The signal delivered first
+ * takes the frame while the thread is still at that syscall's return, and its own
+ * action decides: a handler without SA_RESTART gets EINTR, as natively.
+ */
+static void
+carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
+{
+    sigpending_t *to = info->sigpending[sig], *from = NULL;
+    if (to->use_sigcontext)
+        return;
+    for (int s = 1; s <= MAX_SIGNUM && from == NULL; s++) {
+        for (sigpending_t *p = info->sigpending[s]; p != NULL; p = p->next) {
+            if (p->use_sigcontext) {
+                from = p;
+                break;
+            }
+        }
+    }
+    if (from == NULL)
+        return;
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    /* An ignored signal is dropped without a delivery: the frame stays for the next. */
+    if (act != NULL && act->handler == (handler_t)SIG_IGN)
+        return;
+    from->use_sigcontext = false;
+    if (act != NULL && act->handler != (handler_t)SIG_DFL &&
+        !TESTANY(SA_RESTART, act->flags))
+        return;
+    sigcontext_t *from_sc = get_sigcontext_from_rt_frame(&from->rt_frame);
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    /* Still at the syscall's return: the frame differs from the mcontext only in the
+     * pc, back at the syscall, and the syscall number in the return register.
+     */
+    if (mc->xsp != from_sc->SC_XSP ||
+        dcontext->next_tag !=
+            (app_pc)from_sc->SC_XIP + syscall_instr_length(dr_get_isa_mode(dcontext)))
+        return;
+    kernel_ucontext_t *uc = get_ucontext_from_rt_frame(&to->rt_frame);
+    sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
+    mcontext_to_ucontext(uc, mc);
+    sc->SC_XIP = from_sc->SC_XIP;
+    sc->SC_RETURN_REG = from_sc->SC_RETURN_REG;
+    to->use_sigcontext = true;
+}
+
 void
 receive_pending_signal(dcontext_t *dcontext)
 {
@@ -7883,53 +7949,70 @@ receive_pending_signal(dcontext_t *dcontext)
         special_heap_free(info->sigheap, temp2);
         special_heap_free(info->sigheap, temp3);
     }
-    for (sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (info->sigpending[sig] != NULL) {
-            bool executing = true;
-            /* We do not re-check whether blocked if it was unblocked at receive time
-             * to handle a signal arriving during a mask-changing syscall
-             * (handle_pre_extended_syscall_sigmasks()).  The problem is that we exit
-             * the syscall (restoring the pre-syscall mask) *before* we come here.
-             * We clear the unblocked_at_receipt field below to limit this to the
-             * first syscall, to avoid erroneously delivering more later (xref
-             * i#4998).  We don't need this for sigsuspend because we can delay its
-             * post-syscall mask restore until signal delivery
-             * (terminate_sigsuspend()).
-             */
-            if (!info->sigpending[sig]->unblocked_at_receipt &&
-                kernel_sigismember(&info->app_sigblocked, sig)) {
-                if (reroute_to_unmasked_thread(dcontext, &info->sigpending[sig]->rt_frame,
-                                               sig)) {
-                    temp = info->sigpending[sig];
-                    info->sigpending[sig] = temp->next;
-                    special_heap_free(info->sigheap, temp);
-                    info->num_pending--;
+    /* A signal the app ignores changes nothing for it, so it goes after those that
+     * do: first, it would take the restart frame (carry_syscall_restart()) and
+     * restart the syscall a handler without SA_RESTART should end with EINTR.
+     */
+    bool ignored_last = signal_app_delivery_pending(dcontext);
+    for (int pass = ignored_last ? 0 : 1; pass < 2; pass++) {
+        for (sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (info->sigpending[sig] != NULL) {
+                bool executing = true;
+                if (pass == 0 && app_ignores_signal(info, sig))
+                    continue;
+                /* We do not re-check whether blocked if it was unblocked at receive time
+                 * to handle a signal arriving during a mask-changing syscall
+                 * (handle_pre_extended_syscall_sigmasks()).  The problem is that we exit
+                 * the syscall (restoring the pre-syscall mask) *before* we come here.
+                 * We clear the unblocked_at_receipt field below to limit this to the
+                 * first syscall, to avoid erroneously delivering more later (xref
+                 * i#4998).  We don't need this for sigsuspend because we can delay its
+                 * post-syscall mask restore until signal delivery
+                 * (terminate_sigsuspend()).
+                 */
+                if (!info->sigpending[sig]->unblocked_at_receipt &&
+                    kernel_sigismember(&info->app_sigblocked, sig)) {
+                    if (reroute_to_unmasked_thread(
+                            dcontext, &info->sigpending[sig]->rt_frame, sig)) {
+                        temp = info->sigpending[sig];
+                        info->sigpending[sig] = temp->next;
+                        special_heap_free(info->sigheap, temp);
+                        info->num_pending--;
+                        continue;
+                    }
+                    LOG(THREAD, LOG_ASYNCH, 3, "\tsignal %d is blocked!\n", sig);
                     continue;
                 }
-                LOG(THREAD, LOG_ASYNCH, 3, "\tsignal %d is blocked!\n", sig);
-                continue;
-            }
 
-            LOG(THREAD, LOG_ASYNCH, 3, "\treceiving signal %d\n", sig);
-            /* execute_handler_from_dispatch()'s call to copy_frame_to_stack() is
-             * allowed to remove the front entry from info->sigpending[sig] and
-             * jump to d_r_dispatch.
-             */
-            executing = execute_handler_from_dispatch(dcontext, sig);
-            temp = info->sigpending[sig];
-            info->sigpending[sig] = temp->next;
-            special_heap_free(info->sigheap, temp);
-            info->num_pending--;
-
-            /* only one signal at a time! */
-            if (executing) {
-                /* Make negative so our fcache_enter check makes progress but
-                 * our C code still considers there to be pending signals.
+                LOG(THREAD, LOG_ASYNCH, 3, "\treceiving signal %d\n", sig);
+                /* execute_handler_from_dispatch()'s call to copy_frame_to_stack() is
+                 * allowed to remove the front entry from info->sigpending[sig] and
+                 * jump to d_r_dispatch.
                  */
-                dcontext->signals_pending = -1;
-                break;
+                carry_syscall_restart(dcontext, info, sig);
+                executing = execute_handler_from_dispatch(dcontext, sig);
+                temp = info->sigpending[sig];
+                info->sigpending[sig] = temp->next;
+                special_heap_free(info->sigheap, temp);
+                info->num_pending--;
+                /* The thread has left the interrupted syscall: for the handler, or for
+                 * where the default action sent it.
+                 */
+                if (executing)
+                    signal_forget_syscall_restart(dcontext);
+
+                /* only one signal at a time! */
+                if (executing) {
+                    /* Make negative so our fcache_enter check makes progress but
+                     * our C code still considers there to be pending signals.
+                     */
+                    dcontext->signals_pending = -1;
+                    break;
+                }
             }
         }
+        if (sig <= MAX_SIGNUM)
+            break;
     }
     /* Only one signal can be delivered ignoring the back-in-dispatch blocked set. */
     for (sig = 1; sig <= MAX_SIGNUM; sig++) {
