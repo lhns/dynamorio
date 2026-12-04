@@ -7855,6 +7855,53 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
     return found;
 }
 
+/* The restart frame (i#1145) belongs to the syscall a signal interrupted, not to the
+ * pending entry that recorded it: in a storm, another entry with no frame, one that
+ * arrived while the thread was in DR, can come first.  The signal delivered first
+ * takes the frame while the thread is still at that syscall's return, and its own
+ * action decides: a handler without SA_RESTART gets EINTR, as natively.
+ */
+static void
+carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
+{
+    sigpending_t *to = info->sigpending[sig], *from = NULL;
+    if (to->use_sigcontext)
+        return;
+    for (int s = 1; s <= MAX_SIGNUM && from == NULL; s++) {
+        for (sigpending_t *p = info->sigpending[s]; p != NULL; p = p->next) {
+            if (p->use_sigcontext) {
+                from = p;
+                break;
+            }
+        }
+    }
+    if (from == NULL)
+        return;
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    /* An ignored signal is dropped without a delivery: the frame stays for the next. */
+    if (act != NULL && act->handler == (handler_t)SIG_IGN)
+        return;
+    from->use_sigcontext = false;
+    if (act != NULL && act->handler != (handler_t)SIG_DFL &&
+        !TESTANY(SA_RESTART, act->flags))
+        return;
+    sigcontext_t *from_sc = get_sigcontext_from_rt_frame(&from->rt_frame);
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    /* Still at the syscall's return: the frame differs from the mcontext only in the
+     * pc, back at the syscall, and the syscall number in the return register.
+     */
+    if (mc->xsp != from_sc->SC_XSP ||
+        dcontext->next_tag !=
+            (app_pc)from_sc->SC_XIP + syscall_instr_length(dr_get_isa_mode(dcontext)))
+        return;
+    kernel_ucontext_t *uc = get_ucontext_from_rt_frame(&to->rt_frame);
+    sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
+    mcontext_to_ucontext(uc, mc);
+    sc->SC_XIP = from_sc->SC_XIP;
+    sc->SC_RETURN_REG = from_sc->SC_RETURN_REG;
+    to->use_sigcontext = true;
+}
+
 void
 receive_pending_signal(dcontext_t *dcontext)
 {
@@ -7921,6 +7968,7 @@ receive_pending_signal(dcontext_t *dcontext)
              * allowed to remove the front entry from info->sigpending[sig] and
              * jump to d_r_dispatch.
              */
+            carry_syscall_restart(dcontext, info, sig);
             executing = execute_handler_from_dispatch(dcontext, sig);
             temp = info->sigpending[sig];
             info->sigpending[sig] = temp->next;
