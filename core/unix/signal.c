@@ -7642,8 +7642,10 @@ os_terminate_via_signal(dcontext_t *dcontext, terminate_flags_t flags, int sig)
  * siginfo at its default action, and a sigreturn onto the frame unblocks it: the
  * kernel takes it before any app instruction runs.  The requeue waits for the exit,
  * which can restore the signal mask (a debug build does).  Should the signal not be
- * pending at its default action then (an init ignores it), the process exits with the
- * status a shell shows for it: the app never runs on without DR.  Our dstack outlives
+ * pending at its default action then, the process exits with the status a shell shows
+ * for it.  Blocked, it is queued even where its delivery would drop it, as for a
+ * namespace's init: execute_default_action() leaves such a signal to the app before
+ * we get here (init_ignores_default()).  Our dstack outlives
  * the exit: a thread's own is not freed, so the heap holding it is not released.
  */
 static void
@@ -7690,6 +7692,21 @@ reraise_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *frame)
 #endif
 }
 
+/* A pid namespace's init (its pid 1) ignores a signal whose action is the default,
+ * as the kernel drops it when sent: SIGKILL and SIGSTOP from an ancestor namespace
+ * aside, which DR never sees, only a fault ends it, which the kernel forces.
+ */
+static bool
+init_ignores_default(int sig, kernel_siginfo_t *siginfo, bool forged)
+{
+    if (get_process_id() != 1 || forged)
+        return false;
+    bool fault = (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE ||
+                  sig == SIGTRAP) &&
+        (siginfo->si_code > 0 || siginfo->si_code == SI_KERNEL);
+    return !fault;
+}
+
 static bool
 execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                        sigcontext_t *sc_orig, bool from_dispatch, bool forged)
@@ -7730,7 +7747,8 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
      * If called from execute_handler_from_dispatch(), we need to generate
      * the signal ourselves.
      */
-    if (default_action[sig] != DEFAULT_IGNORE) {
+    if (default_action[sig] != DEFAULT_IGNORE &&
+        !init_ignores_default(sig, &frame->info, forged)) {
         /* A signal that ends the process gets its default action only once every
          * other thread is gone (see signal_fast_exit()).
          */
