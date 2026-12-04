@@ -8421,6 +8421,8 @@ pre_system_call(dcontext_t *dcontext)
      * in syscall itself)
      */
     dcontext->sys_num = os_normalized_sysnum((int)MCXT_SYSNUM_REG(mc), NULL, dcontext);
+    /* A new syscall: the thread has left any it was interrupted in. */
+    signal_forget_syscall_restart(dcontext);
 #if defined(LINUX) && defined(X86) && defined(X64)
     syscall_restart_pre(dcontext);
 #endif
