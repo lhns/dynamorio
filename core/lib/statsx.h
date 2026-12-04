@@ -267,6 +267,7 @@ STATS_DEF("Fcache units flushed w/ no live fragments", cache_units_flushed_noliv
 STATS_DEF("Flushes of vmvector areas", num_flush_vmvector)
 STATS_DEF("Shared deletion regions unlinked", num_shared_flush_regions)
 STATS_DEF("Shared deletion region walks", num_shared_flush_walks)
+STATS_DEF("Flush walks squashing a grown-in trace", num_flush_late_trace_squash)
 STATS_DEF("Shared deletion region at-syscall walks", num_shared_flush_atsyscall)
 STATS_DEF("Shared deletion ref count decrements", num_shared_flush_refdec)
 STATS_DEF("Shared deletion flushtime diff > #threads", num_shared_flush_diffthreads)

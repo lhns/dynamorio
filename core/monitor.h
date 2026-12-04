@@ -101,6 +101,8 @@ app_pc
 cur_trace_tag(dcontext_t *dcontext);
 void *
 cur_trace_vmlist(dcontext_t *dcontext);
+bool
+trace_lists_hold(dcontext_t *dcontext, void *entry);
 
 /* This routine internally calls enter_couldbelinking, thus it is safe
  * to call from any linking state. Restores linking to previous state at exit.

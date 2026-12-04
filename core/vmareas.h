@@ -685,6 +685,8 @@ vm_area_destroy_list(dcontext_t *dcontext, void *vmlist);
 
 bool
 vm_list_overlaps(dcontext_t *dcontext, void *vmlist, app_pc start, app_pc end);
+bool
+vm_list_contains(void *vmlist, void *entry);
 
 void
 vm_area_remove_fragment(dcontext_t *dcontext, fragment_t *f);

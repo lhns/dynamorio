@@ -406,6 +406,21 @@ is_building_trace(dcontext_t *dcontext)
     return (md->trace_tag != NULL);
 }
 
+/* Whether entry is on the area list of the trace being built or of one of its blocks. */
+bool
+trace_lists_hold(dcontext_t *dcontext, void *entry)
+{
+    monitor_data_t *md = (monitor_data_t *)dcontext->monitor_field;
+    uint i;
+    if (vm_list_contains(md->trace_vmlist, entry))
+        return true;
+    for (i = 0; i < md->num_blks; i++) {
+        if (vm_list_contains(md->blk_info[i].vmlist, entry))
+            return true;
+    }
+    return false;
+}
+
 app_pc
 cur_trace_tag(dcontext_t *dcontext)
 {
