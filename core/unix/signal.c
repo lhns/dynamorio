@@ -1981,7 +1981,12 @@ set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler)
      * alt stack: seems too corner-case to be worth increasing stack size.
      */
     kernel_sigdelset(&act->mask, SIGSEGV);
-    if (sig == SUSPEND_SIGNAL || sig == SIGSEGV)
+    /* Not our suspend signal: it is real-time, so the app's own queue, and the
+     * kernel stacks a frame for each queued one before our handler runs, which
+     * overflows the sigstack.  Blocked in its own handler, they come one at a
+     * time; handle_suspend_signal() unblocks the app's mask while it waits.
+     */
+    if (sig == SIGSEGV)
         act->flags |= SA_NODEFER;
     /* Sigset is a 1 or 2 elt array of longs on X64/X86.  Treat as 2 elt of
      * uint32. */
@@ -7183,9 +7188,12 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
         ASSERT_NOT_REACHED();
         return;
     }
-    ASSERT(info->sighand->action[sig] != NULL &&
-           info->sighand->action[sig]->handler != (handler_t)SIG_IGN &&
-           info->sighand->action[sig]->handler != (handler_t)SIG_DFL);
+    /* Natively an ignored signal is dropped when sent.  It reaches a native or
+     * stopped thread when it is DR's suspend signal too, which such a thread keeps
+     * unblocked.
+     */
+    if (info->sighand->action[sig]->handler == (handler_t)SIG_IGN)
+        return;
 
     RSTATS_INC(num_signals);
     RSTATS_INC(num_native_signals);
