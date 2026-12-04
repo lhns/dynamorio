@@ -597,7 +597,7 @@ static volatile uint vmp_aseq_ctr;
 /* LAB ONLY: ring of multi_entry_t frees, to find a block's earlier free once reused */
 typedef struct {
     void *addr, *who;
-    uint tid, seq, owner, aseq, lk;
+    uint tid, seq, owner, aseq, lk, fno;
 } vmp_ring_t;
 static vmp_ring_t vmp_ring[0x10000];
 static volatile uint vmp_ring_idx;
@@ -614,6 +614,10 @@ vmp_ring_add(multi_entry_t *m, void *who, uint seq)
     /* 1: the freer holds the shared areas' write lock; 2: it is the flusher */
     vmp_ring[i].lk = (self_owns_write_lock(&shared_data->areas.lock) ? 1 : 0) |
         (is_self_flushing() ? 2 : 0);
+    {
+        extern volatile uint vmp_flush_no;
+        vmp_ring[i].fno = vmp_flush_no;
+    }
 }
 static void
 vmp_ring_dump(void *addr)
@@ -625,9 +629,9 @@ vmp_ring_dump(void *addr)
             continue;
         found++;
         print_file(STDERR,
-                   "VMPRING " PFX " freed by tid %d seq %d who " PFX " owner %d aseq %d lk %d\n",
+                   "VMPRING " PFX " freed by tid %d seq %d who " PFX " owner %d aseq %d lk %d flush %d\n",
                    addr, (int)r->tid, (int)r->seq, r->who, (int)r->owner, (int)r->aseq,
-                   (int)r->lk);
+                   (int)r->lk, (int)r->fno);
     }
 }
 static void
@@ -9084,6 +9088,12 @@ squash_traces_on_fraglist(vm_area_t *area)
  * (handle_modified_code()): every entry must be a live multi entry of that fragment.
  * Report the first that is not, with the writer's synch state and the free histories.
  */
+static uint
+vmp_flush_no_pub(void)
+{
+    extern volatile uint vmp_flush_no;
+    return vmp_flush_no;
+}
 static void
 vmp_check_fchain(dcontext_t *dc, fragment_t *f)
 {
@@ -9101,11 +9111,11 @@ vmp_check_fchain(dcontext_t *dc, fragment_t *f)
             continue;
         print_file(STDERR,
                    "VMPSMC writer tid %d bits 0x%x at_syscall %d flushtime %d global %d;"
-                   " F " PFX " flags 0x%x tag " PFX "; entry %d " PFX "\n",
+                   " flush %d; F " PFX " flags 0x%x tag " PFX "; entry %d " PFX "\n",
                    d_r_get_thread_id(), dc == GLOBAL_DCONTEXT ? 0 : vmp_thread_bits(dc),
                    dc == GLOBAL_DCONTEXT ? -1 : (int)get_at_syscall(dc),
                    dc == GLOBAL_DCONTEXT ? -1 : (int)vmp_flushtime(dc),
-                   (int)flushtime_global, f, f->flags, f->tag, i, e);
+                   (int)flushtime_global, (int)vmp_flush_no_pub(), f, f->flags, f->tag, i, e);
         vmp_fring_dump(f);
         if ((ptr_uint_t)e >= 0x10000) {
             multi_entry_t *m = (multi_entry_t *)e;
