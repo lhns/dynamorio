@@ -2009,18 +2009,26 @@ void
 mark_thread_execve(thread_record_t *tr, bool execve)
 {
     ASSERT((execve && !tr->execve) || (!execve && tr->execve));
-    tr->execve = execve;
+    /* A thread marked execve is left out of the thread lists and counts that give
+     * pending shared deletions their ref counts, so it must stop decrementing them
+     * in the same step (fragment_thread_hide_from_flushes()).
+     */
+    if (!execve)
+        fragment_thread_settle_hidden_flushes(tr->dcontext);
     d_r_mutex_lock(&all_threads_lock);
+    d_r_mutex_lock(&shared_cache_flush_lock);
+    tr->execve = execve;
     if (execve) {
-        /* since we free on a second vfork we should never accumulate
-         * more than one
+        /* Several can be in execve at once: vforks from several threads, and a child
+         * still watched is kept past the next vfork (cleanup_after_vfork_execve()).
          */
-        ASSERT(num_execve_threads == 0);
         num_execve_threads++;
     } else {
         ASSERT(num_execve_threads > 0);
         num_execve_threads--;
     }
+    fragment_thread_hide_from_flushes(tr->dcontext, execve);
+    d_r_mutex_unlock(&shared_cache_flush_lock);
     d_r_mutex_unlock(&all_threads_lock);
 }
 #endif /* UNIX */

@@ -9670,6 +9670,9 @@ vm_area_unlink_incoming(dcontext_t *dcontext, app_pc pc)
     }
 }
 
+static bool
+check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed, bool listed);
+
 /* Decrements ref counts for thread-shared pending-deletion fragments,
  * and deletes those whose count has reached 0.
  * If dcontext==GLOBAL_DCONTEXT, does NOT check the ref counts and assumes it's
@@ -9680,6 +9683,21 @@ vm_area_unlink_incoming(dcontext_t *dcontext, app_pc pc)
  */
 bool
 vm_area_check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed)
+{
+    return check_shared_pending(dcontext, was_I_flushed, false);
+}
+
+/* For a flusher at its end, acting for a thread of its thread list (which it counted
+ * even if the thread was marked execve since).
+ */
+bool
+vm_area_check_shared_pending_listed(dcontext_t *dcontext)
+{
+    return check_shared_pending(dcontext, NULL, true);
+}
+
+static bool
+check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed, bool listed)
 {
     pending_delete_t *pend;
     pending_delete_t *pend_prev = NULL;
@@ -9742,7 +9760,8 @@ vm_area_check_shared_pending(dcontext_t *dcontext, fragment_t *was_I_flushed)
                 STATS_INC(num_shared_flush_atexit);
             else
                 STATS_INC(num_shared_flush_atreset);
-        } else if (get_flushtime_last_update(dcontext) < pend->flushtime_deleted) {
+        } else if (fragment_thread_owes_pending(dcontext, pend->flushtime_deleted,
+                                                listed)) {
             ASSERT(pend->ref_count > 0);
             pend->ref_count--;
             STATS_INC(num_shared_flush_refdec);

@@ -1842,6 +1842,7 @@ fragment_thread_reset_init(dcontext_t *dcontext)
         pt->flushtime_last_update = 0;
     else
         ATOMIC_4BYTE_ALIGNED_READ(&flushtime_global, &pt->flushtime_last_update);
+    pt->flushes_hidden = false;
 
     /* set initial hashtable sizes */
     hashtable_fragment_init(
@@ -5397,6 +5398,61 @@ get_flushtime_last_update(dcontext_t *dcontext)
     return pt->flushtime_last_update;
 }
 
+/* A vfork child marked execve (mark_thread_execve()) is left out of the thread
+ * lists and counts that give a pending shared deletion its ref count, but it stays
+ * a thread until cleanup_after_vfork_execve() exits it, and that exit decremented
+ * every pending deletion newer than its last update: those made while it was
+ * hidden too, which did not count it, freeing their fragments while a thread still
+ * ran them.  Hiding records the flushtime then; a hidden thread decrements only the
+ * deletions up to it.  The caller holds all_threads_lock and shared_cache_flush_lock,
+ * so hiding is atomic with a flusher's thread list and with a lazy list's count.
+ */
+void
+fragment_thread_hide_from_flushes(dcontext_t *dcontext, bool hide)
+{
+    per_thread_t *pt;
+    if (RUNNING_WITHOUT_CODE_CACHE() || dcontext == NULL)
+        return;
+    pt = (per_thread_t *)dcontext->fragment_field;
+    if (pt == NULL)
+        return;
+    ASSERT_OWN_MUTEX(true, &shared_cache_flush_lock);
+    if (hide) {
+        pt->flushtime_hidden = flushtime_global;
+        pt->flushes_hidden = true;
+    } else {
+        /* Deletions made while hidden did not count it; it settled the earlier
+         * ones (fragment_thread_settle_hidden_flushes()).
+         */
+        pt->flushes_hidden = false;
+        pt->flushtime_last_update = flushtime_global;
+    }
+}
+
+/* Before a hidden thread is counted again (its execve failed): it decrements the
+ * deletions it was counted in, those up to when it was hidden.
+ */
+void
+fragment_thread_settle_hidden_flushes(dcontext_t *dcontext)
+{
+    if (RUNNING_WITHOUT_CODE_CACHE() || dcontext == NULL ||
+        dcontext->fragment_field == NULL || !DYNAMO_OPTION(shared_deletion))
+        return;
+    vm_area_check_shared_pending(dcontext, NULL);
+}
+
+/* Whether dcontext still owes a decrement to a pending deletion made at
+ * flushtime_deleted.  listed: a flusher whose thread list had it acts for it.
+ */
+bool
+fragment_thread_owes_pending(dcontext_t *dcontext, uint flushtime_deleted, bool listed)
+{
+    per_thread_t *pt = (per_thread_t *)dcontext->fragment_field;
+    if (pt->flushtime_last_update >= flushtime_deleted)
+        return false;
+    return listed || !pt->flushes_hidden || flushtime_deleted <= pt->flushtime_hidden;
+}
+
 void
 set_flushtime_last_update(dcontext_t *dcontext, uint val)
 {
@@ -6760,12 +6816,18 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
             uint pre_flushtime;
             ATOMIC_4BYTE_ALIGNED_READ(&flushtime_global, &pre_flushtime);
 #endif
-            vm_area_check_shared_pending(tgt_dcontext, NULL);
+            vm_area_check_shared_pending_listed(tgt_dcontext);
             /* lazy deletion may inc flushtime_global, so may have a higher
              * value than our cached one, but should never be lower
              */
             ASSERT(tgt_pt->flushtime_last_update >= pre_flushtime);
             tgt_pt->at_syscall_at_flush = false;
+        } else if (DYNAMO_OPTION(shared_deletion) && flush_threads[i]->execve) {
+            /* A vfork child marked execve since we listed it: we counted it, but it
+             * will not decrement what we added after it hid
+             * (fragment_thread_hide_from_flushes()).  It runs no fragment.
+             */
+            vm_area_check_shared_pending_listed(tgt_dcontext);
         }
 
         if (tgt_dcontext != dcontext) {
