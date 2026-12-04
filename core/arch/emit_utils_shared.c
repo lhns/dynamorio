@@ -4838,6 +4838,12 @@ emit_do_syscall_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
 #ifdef UNIX
     instr_t *post_syscall;
 #endif
+#ifdef SINGLE_SEGMENT_TLS
+    /* The syscall instruction runs in DR's text (see single_segment_do_syscall). */
+    byte *start_pc = pc;
+    bool in_text = syscall_instr == NULL && interrupt == 0 &&
+        code->gencode_mode == GENCODE_X64;
+#endif
 
 #if defined(UNIX) && defined(X86_32)
     /* PR 286922: 32-bit clone syscall cannot use vsyscall: must be int */
@@ -4923,6 +4929,24 @@ emit_do_syscall_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
     *syscall_offs += RISCV64_INSTR_SIZE * 2;
 #endif
 
+#ifdef SINGLE_SEGMENT_TLS
+    if (in_text) {
+        /* jmp *stub, returning to post_syscall: the stub's syscall is the one a host
+         * sees, and the after-syscall pc is in the stub (do_syscall_after_pc()).
+         */
+        byte *stub = handle_clone ? (byte *)single_segment_do_clone_syscall
+                                  : (byte *)single_segment_do_syscall;
+        instr_t *lit = instr_build_bits(dcontext, OP_UNDECODED, sizeof(stub));
+        instr_destroy(dcontext, syscall);
+        instr_set_raw_bytes(lit, (byte *)&stub, sizeof(stub));
+        instr_allocate_raw_bits(dcontext, lit, sizeof(stub));
+        APP(&ilist,
+            INSTR_CREATE_jmp_ind(dcontext, opnd_create_mem_instr(lit, 0, OPSZ_PTR)));
+        APP(&ilist, lit);
+        post_syscall = INSTR_CREATE_label(dcontext);
+        APP(&ilist, post_syscall);
+    } else {
+#endif
     /* system call itself -- using same method we've observed OS using */
     APP(&ilist, syscall);
 #ifdef UNIX
@@ -4946,6 +4970,9 @@ emit_do_syscall_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
     }
 #    endif
     post_syscall = instrlist_last(&ilist);
+#endif
+#ifdef SINGLE_SEGMENT_TLS
+    }
 #endif
 
     /* go to fcache return -- use special syscall linkstub */
@@ -4979,7 +5006,9 @@ emit_do_syscall_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
     /* now encode the instructions */
     pc =
         instrlist_encode_to_copy(dcontext, &ilist, vmcode_get_writable_addr(pc), pc, NULL,
-#ifdef UNIX
+#ifdef SINGLE_SEGMENT_TLS
+                                 handle_clone || in_text /* instr targets */
+#elif defined(UNIX)
                                  handle_clone /* instr targets */
 #else
                                  false /* no instr targets */
@@ -4987,6 +5016,17 @@ emit_do_syscall_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
         );
     ASSERT(pc != NULL);
     pc = vmcode_get_executable_addr(pc);
+#ifdef SINGLE_SEGMENT_TLS
+    if (in_text) {
+        /* Where the stub returns to. */
+        byte *ret = start_pc + post_syscall->offset;
+        if (handle_clone)
+            single_segment_do_clone_syscall_ret = ret;
+        else
+            single_segment_do_syscall_ret = ret;
+        *syscall_offs = (uint)post_syscall->offset;
+    }
+#endif
 
     /* free the instrlist_t elements */
     instrlist_clear(dcontext, &ilist);
@@ -5222,6 +5262,10 @@ update_syscall(dcontext_t *dcontext, byte *pc)
 void
 update_syscalls(dcontext_t *dcontext)
 {
+#    ifdef SINGLE_SEGMENT_TLS
+    /* x86-64 always uses syscall, and the instructions sit in DR's text. */
+    return;
+#    endif
     byte *pc;
     generated_code_t *code = THREAD_GENCODE(dcontext);
     protect_generated_code(code, WRITABLE);

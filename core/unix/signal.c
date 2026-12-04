@@ -248,6 +248,12 @@ typedef struct _clone_record_t {
      * we store it here if necessary (clone w/o CLONE_SETTLS or vfork).
      */
     void *app_lib_tls_base;
+#elif defined(SINGLE_SEGMENT_TLS)
+    /* The child's app %fs base: the parent's, or the tls argument of a CLONE_SETTLS
+     * clone (handle_clone_pre() takes the flag off).  The child starts on DR's
+     * segment either way.
+     */
+    void *app_lib_tls_base;
 #endif
     /* we leave some padding at base of stack for dynamorio_clone
      * to store values
@@ -958,6 +964,11 @@ create_clone_record(dcontext_t *dcontext, reg_t *app_thread_xsp)
     record->app_lib_tls_base = (!TESTANY(CLONE_SETTLS, record->clone_flags))
         ? os_get_app_tls_base(dcontext, TLS_REG_LIB)
         : NULL;
+#elif defined(SINGLE_SEGMENT_TLS)
+    /* For CLONE_SETTLS, handle_clone_pre() sets it. */
+    record->app_lib_tls_base = (!TESTANY(CLONE_SETTLS, record->clone_flags))
+        ? os_get_app_tls_base(dcontext, TLS_REG_LIB)
+        : NULL;
 #endif
     LOG(THREAD, LOG_ASYNCH, 1, "create_clone_record: thread " TIDFMT ", pc " PFX "\n",
         record->caller_id, record->continuation_pc);
@@ -1172,6 +1183,24 @@ set_app_lib_tls_base_from_clone_record(dcontext_t *dcontext, void *record)
 }
 #endif
 
+#ifdef SINGLE_SEGMENT_TLS
+void
+set_clone_record_app_lib_tls_base(void *record, void *base)
+{
+    ((clone_record_t *)record)->app_lib_tls_base = base;
+}
+
+void
+set_app_lib_tls_base_from_clone_record(dcontext_t *dcontext, void *record)
+{
+    if (((clone_record_t *)record)->app_lib_tls_base != NULL) {
+        /* child and parent share the same TLS */
+        os_set_app_tls_base(dcontext, TLS_REG_LIB,
+                            ((clone_record_t *)record)->app_lib_tls_base);
+    }
+}
+#endif
+
 void
 restore_clone_param_from_clone_record(dcontext_t *dcontext, void *record)
 {
@@ -1185,6 +1214,10 @@ restore_clone_param_from_clone_record(dcontext_t *dcontext, void *record)
         if (crec->clone_sysnum == SYS_clone) {
             set_syscall_param(dcontext, SYSCALL_PARAM_CLONE_STACK,
                               get_mcontext(dcontext)->xsp);
+#    ifdef SINGLE_SEGMENT_TLS
+            /* And the flags, which may have lost CLONE_SETTLS (handle_clone_pre()). */
+            set_syscall_param(dcontext, 0, (reg_t)crec->clone_flags);
+#    endif
         } else if (crec->clone_sysnum == SYS_clone3) {
 #    ifdef X86
             set_syscall_param(dcontext, SYSCALL_PARAM_CLONE3_CLONE_ARGS,
@@ -6191,7 +6224,8 @@ main_signal_handler_C(byte *xsp)
      * e.g., synchronize_dynamic_options grabs the stats_lock!
      */
     if (sig == SUSPEND_SIGNAL) {
-        if (proc_get_vendor() == VENDOR_AMD) {
+        /* SINGLE_SEGMENT_TLS never uses %gs, so the AMD %gs bug cannot bite. */
+        if (proc_get_vendor() == VENDOR_AMD && !IF_SINGLE_SEGMENT_TLS_ELSE(true, false)) {
             /* i#3356: Work around an AMD processor bug where it does not clear the
              * hidden gs base when the gs selector is written.  Pre-4.7 Linux kernels
              * leave the prior thread's base in place on a switch due to this.

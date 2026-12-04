@@ -54,6 +54,9 @@
 #endif
 
 #include <asm/ldt.h>
+#ifdef SINGLE_SEGMENT_TLS
+#    include <errno.h>
+#endif
 
 #ifdef X64
 /* Linux GDT layout in x86_64:
@@ -430,6 +433,24 @@ tls_thread_init(os_local_state_t *os_tls, byte *segment)
     uint selector;
     int index = -1;
     int res;
+#ifdef SINGLE_SEGMENT_TLS
+    /* One %fs base: the private libraries' thread pointer, with DR's TLS
+     * DR_TLS_SEG_OFFSET above it.  %gs and the GDT/LDT are never touched.
+     */
+    res = dynamorio_syscall(SYS_arch_prctl, 2, ARCH_SET_FS, segment - DR_TLS_SEG_OFFSET);
+    if (res < 0) {
+        SYSLOG_INTERNAL_ERROR("arch_prctl(ARCH_SET_FS) failed: %d", res);
+        os_terminate(NULL, TERMINATE_PROCESS);
+        ASSERT_NOT_REACHED();
+    }
+    os_tls->tls_type = TLS_TYPE_ARCH_PRCTL;
+    if (!dynamo_initialized)
+        tls_using_msr = true;
+    LOG(GLOBAL, LOG_THREADS, 1, "os_tls_init: %%fs base " PFX " for DR's TLS " PFX "\n",
+        segment - DR_TLS_SEG_OFFSET, segment);
+    os_tls->ldt_index = index;
+    return;
+#endif
 #ifdef X64
     /* First choice is gdt, which means arch_prctl.  Since this may fail
      * on some kernels, we require -heap_in_lower_4GB so we can fall back
@@ -584,7 +605,10 @@ tls_thread_init(os_local_state_t *os_tls, byte *segment)
 bool
 tls_thread_preinit(void)
 {
-#ifdef X64
+#ifdef SINGLE_SEGMENT_TLS
+    /* The i#3356 workaround writes %gs, which this build never uses. */
+    return true;
+#elif defined(X64)
     /* i#3356: Write a non-zero value to the gs base to work around an AMD bug
      * present on pre-4.7 Linux kernels.  See the call to this in our signal
      * handler for more information.
@@ -635,7 +659,7 @@ tls_thread_free(tls_type_t tls_type, int index)
         dynamorio_syscall(SYS_set_thread_area, 1, &desc);
         ASSERT(res >= 0);
     }
-#ifdef X64
+#if defined(X64) && !defined(SINGLE_SEGMENT_TLS)
     else if (tls_type == TLS_TYPE_ARCH_PRCTL) {
         byte *restore_base =
             /* i#3356: We need a non-zero value for AMD */
@@ -870,6 +894,40 @@ os_set_dr_seg(dcontext_t *dcontext, reg_id_t seg)
                                           : ostd->priv_lib_tls_base);
     ASSERT(res >= 0);
 }
+
+#    ifdef SINGLE_SEGMENT_TLS
+bool
+tls_emulate_arch_prctl(dcontext_t *dcontext, int code, reg_t arg, reg_t *res)
+{
+    os_local_state_t *os_tls = get_os_tls();
+    void **app_base;
+    switch (code) {
+    case ARCH_SET_FS:
+    case ARCH_GET_FS: app_base = &os_tls->app_lib_tls_base; break;
+    case ARCH_SET_GS:
+    case ARCH_GET_GS: app_base = &os_tls->app_alt_tls_base; break;
+    default: return false;
+    }
+    if (code == ARCH_SET_FS || code == ARCH_SET_GS) {
+        /* The kernel's check: a user-space address. */
+        if (arg >= (reg_t)0x800000000000ULL) {
+            *res = (reg_t)-EPERM;
+            return true;
+        }
+        *app_base = (void *)arg;
+        *res = 0;
+    } else {
+        *res = safe_write_ex((void *)arg, sizeof(void *), app_base, NULL)
+            ? 0
+            : (reg_t)-EFAULT;
+    }
+    LOG(THREAD, LOG_THREADS, 2,
+        "thread " TIDFMT " arch_prctl 0x%x emulated => app lib tls base: " PFX
+        ", alt tls base: " PFX "\n",
+        d_r_get_thread_id(), code, os_tls->app_lib_tls_base, os_tls->app_alt_tls_base);
+    return true;
+}
+#    endif
 
 void
 tls_handle_post_arch_prctl(dcontext_t *dcontext, int code, reg_t base)

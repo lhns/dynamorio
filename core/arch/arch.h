@@ -1287,6 +1287,23 @@ emit_do_syscall(dcontext_t *dcontext, generated_code_t *code, byte *pc,
                 byte *fcache_return_pc, bool thread_shared, int interrupt,
                 uint *syscall_offs /*OUT*/);
 
+#ifdef SINGLE_SEGMENT_TLS
+/* In x86.asm: the syscall instructions of do_syscall and do_clone_syscall, kept in
+ * DR's text so that a host that handles syscalls by rewriting the text they sit in
+ * finds them.  Each stub is a 5-byte nop (room for such a rewrite), the syscall, and
+ * a jump back to its *_ret.
+ */
+void
+single_segment_do_syscall(void);
+void
+single_segment_do_clone_syscall(void);
+void
+single_segment_syscalls_end(void);
+#    define SINGLE_SEGMENT_SYSCALL_END 7 /* offset of the pc after the syscall */
+extern byte *single_segment_do_syscall_ret;
+extern byte *single_segment_do_clone_syscall_ret;
+#endif
+
 #ifdef AARCH64
 /* Generate move (immediate) of a 64-bit value using at most 4 instructions.
  * pc must be a writable (vmcode) pc.

@@ -1785,6 +1785,23 @@ in_generated_shared_routine(dcontext_t *dcontext, cache_pc pc)
     return false;
 }
 
+#ifdef SINGLE_SEGMENT_TLS
+/* Set when do_syscall and do_clone_syscall are emitted: where the stubs return. */
+byte *single_segment_do_syscall_ret;
+byte *single_segment_do_clone_syscall_ret;
+#endif
+
+/* The pc after do_syscall's syscall instruction. */
+static inline cache_pc
+do_syscall_after_pc(generated_code_t *code)
+{
+#ifdef SINGLE_SEGMENT_TLS
+    if (code->gencode_mode == GENCODE_X64)
+        return (cache_pc)single_segment_do_syscall + SINGLE_SEGMENT_SYSCALL_END;
+#endif
+    return (cache_pc)(code->do_syscall + code->do_syscall_offs);
+}
+
 bool
 in_generated_routine(dcontext_t *dcontext, cache_pc pc)
 {
@@ -1792,7 +1809,9 @@ in_generated_routine(dcontext_t *dcontext, cache_pc pc)
 
     return (
         (pc >= (cache_pc)(code->gen_start_pc) && pc < (cache_pc)(code->commit_end_pc)) ||
-        in_generated_shared_routine(dcontext, pc));
+        in_generated_shared_routine(dcontext, pc)
+            IF_SINGLE_SEGMENT_TLS(|| (pc >= (cache_pc)single_segment_do_syscall &&
+                                      pc < (cache_pc)single_segment_syscalls_end)));
     /* XXX: what about inlined IBL stubs */
 }
 
@@ -2637,7 +2656,7 @@ after_do_syscall_code_ex(dcontext_t *dcontext _IF_X86_64(gencode_mode_t mode))
 {
     generated_code_t *code = get_emitted_routines_code(dcontext _IF_X86_64(mode));
     ASSERT(code != NULL);
-    return (cache_pc)(code->do_syscall + code->do_syscall_offs);
+    return do_syscall_after_pc(code);
 }
 
 cache_pc
@@ -2659,7 +2678,7 @@ after_do_shared_syscall_addr(dcontext_t *dcontext)
     IF_X86_64(ASSERT_NOT_REACHED()); /* else have to worry about GENCODE_X86 */
     ASSERT(code != NULL);
     ASSERT(code->do_syscall != NULL);
-    return (cache_pc)(code->do_syscall + code->do_syscall_offs);
+    return do_syscall_after_pc(code);
 }
 
 cache_pc
@@ -2670,7 +2689,7 @@ after_do_syscall_addr(dcontext_t *dcontext)
         get_emitted_routines_code(dcontext _IF_X86_64(GENCODE_FROM_DCONTEXT));
     ASSERT(code != NULL);
     ASSERT(code->do_syscall != NULL);
-    return (cache_pc)(code->do_syscall + code->do_syscall_offs);
+    return do_syscall_after_pc(code);
 }
 
 bool
@@ -2679,7 +2698,7 @@ is_after_main_do_syscall_addr(dcontext_t *dcontext, cache_pc pc)
     generated_code_t *code =
         get_emitted_routines_code(dcontext _IF_X86_64(GENCODE_FROM_DCONTEXT));
     ASSERT(code != NULL);
-    return (pc == (cache_pc)(code->do_syscall + code->do_syscall_offs));
+    return (pc == do_syscall_after_pc(code));
 }
 
 bool
@@ -2689,7 +2708,7 @@ is_after_do_syscall_addr(dcontext_t *dcontext, cache_pc pc)
         get_emitted_routines_code(dcontext _IF_X86_64(GENCODE_FROM_DCONTEXT));
     ASSERT(code != NULL);
     return (
-        pc == (cache_pc)(code->do_syscall + code->do_syscall_offs) ||
+        pc == do_syscall_after_pc(code) ||
         pc ==
             (cache_pc)(code->do_int_syscall + code->do_int_syscall_offs) IF_VMX86(
                 ||
@@ -2727,7 +2746,7 @@ is_after_syscall_that_rets(dcontext_t *dcontext, cache_pc pc)
         get_emitted_routines_code(dcontext _IF_X86_64(GENCODE_FROM_DCONTEXT));
     ASSERT(code != NULL);
     return (
-        (pc == (cache_pc)(code->do_syscall + code->do_syscall_offs) &&
+        (pc == do_syscall_after_pc(code) &&
          does_syscall_ret_to_callsite()) ||
         pc ==
             (cache_pc)(code->do_int_syscall + code->do_int_syscall_offs) IF_VMX86(

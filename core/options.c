@@ -2315,6 +2315,28 @@ check_option_compatibility_helper(int recurse_count)
     }
 #    endif
 
+#    ifdef SINGLE_SEGMENT_TLS
+    /* The private libraries' TLS and DR's share %fs: the app's segment must be
+     * emulated, and TLS reads before init must be safe.
+     */
+    if (!INTERNAL_OPTION(private_loader) || !INTERNAL_OPTION(mangle_app_seg) ||
+        !INTERNAL_OPTION(safe_read_tls_init)) {
+        USAGE_ERROR("SINGLE_SEGMENT_TLS requires -private_loader, -mangle_app_seg and "
+                    "-safe_read_tls_init");
+        dynamo_options.private_loader = true;
+        dynamo_options.mangle_app_seg = true;
+        dynamo_options.safe_read_tls_init = true;
+        changed_options = true;
+    }
+    /* Every app syscall goes through do_syscall, whose syscall instruction sits in
+     * DR's text (an inlined one would sit in the code cache).
+     */
+    if (DYNAMO_OPTION(ignore_syscalls)) {
+        dynamo_options.ignore_syscalls = false;
+        changed_options = true;
+    }
+#    endif
+
 #    ifdef UNIX
 #        if (defined(ARM) || defined(LINUX)) && !defined(STATIC_LIBRARY)
     if (!INTERNAL_OPTION(private_loader)) {

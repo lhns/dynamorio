@@ -478,8 +478,21 @@ privload_mod_tls_primary_thread_init(privmod_t *mod)
 }
 #endif
 
+#ifdef SINGLE_SEGMENT_TLS
+size_t
+privload_tls_size(void)
+{
+    ASSERT(tcb_size_estimate == DR_TLS_SEG_OFFSET);
+    return ALIGN_FORWARD(client_tls_size, PAGE_SIZE);
+}
+#endif
+
+/* With SINGLE_SEGMENT_TLS the caller maps the memory: the thread pointer is
+ * in_dr_tp, DR's TLS follows the TCB, and the mapping starts privload_tls_size()
+ * below DR's TLS.
+ */
 void *
-privload_tls_init(void *app_tp, bool use_safe_read)
+privload_tls_init(void *app_tp, bool use_safe_read _IF_SINGLE_SEGMENT_TLS(byte *in_dr_tp))
 {
     size_t client_tls_alloc_size = ALIGN_FORWARD(client_tls_size, PAGE_SIZE);
     app_pc dr_tp;
@@ -489,8 +502,12 @@ privload_tls_init(void *app_tp, bool use_safe_read)
     /* XXX: These should be a thread logs, but dcontext is not ready yet. */
     LOG(GLOBAL, LOG_LOADER, 2, "%s: app TLS segment base is " PFX "\n", __FUNCTION__,
         app_tp);
+#ifdef SINGLE_SEGMENT_TLS
+    dr_tp = in_dr_tp + tcb_size_estimate - client_tls_alloc_size;
+#else
     dr_tp = heap_mmap(client_tls_alloc_size, MEMPROT_READ | MEMPROT_WRITE,
                       VMM_SPECIAL_MMAP | VMM_PER_THREAD);
+#endif
     ASSERT(APP_LIBC_TLS_SIZE + TLS_PRE_TCB_SIZE + tcb_size_estimate <=
            client_tls_alloc_size);
 #if defined(AARCHXX) || defined(RISCV64)
@@ -640,6 +657,10 @@ privload_tls_exit(void *dr_tp)
     size_t client_tls_alloc_size = ALIGN_FORWARD(client_tls_size, PAGE_SIZE);
     if (dr_tp == NULL)
         return;
+#ifdef SINGLE_SEGMENT_TLS
+    /* os_tls_exit() unmaps it together with DR's TLS. */
+    return;
+#endif
 #ifndef X86
     dr_tp = dr_tp - TLS_PRE_TCB_SIZE IF_RISCV64(-sizeof(tcb_head_t));
 #else

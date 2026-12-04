@@ -298,6 +298,21 @@ handle_app_brk(dcontext_t *dcontext, byte *lowest_brk /*if known*/, byte *old_br
                byte *new_brk);
 #endif
 
+#ifdef SINGLE_SEGMENT_TLS
+/* An ELF note (name "gVisor", type 1, no descriptor) telling a host that runs this
+ * binary that it translates the code it runs: the host must leave the app's code as
+ * it is, while this binary's own syscalls stay in its text.
+ */
+asm(".pushsection .note.gvisor-translator,\"a\",@note\n"
+    ".balign 4\n"
+    ".long 7\n" /* namesz */
+    ".long 0\n" /* descsz */
+    ".long 1\n" /* type */
+    ".asciz \"gVisor\"\n"
+    ".balign 4\n"
+    ".popsection\n");
+#endif
+
 /* full path to our own library, used for execve */
 static char dynamorio_library_path[MAXIMUM_PATH]; /* just dir */
 static char dynamorio_library_filepath[MAXIMUM_PATH];
@@ -1754,43 +1769,45 @@ os_timeout(int time_in_milliseconds)
                              : "memory", ASM_XAX, ASM_XDX);
 
 #elif defined(X86)
+/* DR's TLS is DR_TLS_SEG_OFFSET past the segment base (SINGLE_SEGMENT_TLS). */
+#    define DR_TLS_IMM(imm) ((imm) + DR_TLS_SEG_OFFSET)
 #    define WRITE_TLS_SLOT_IMM(imm, var)       \
         IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED()); \
         ASSERT(sizeof(var) == sizeof(void *)); \
-        asm volatile("mov %0, %" ASM_SEG ":%c1" : : "r"(var), "i"(imm));
+        asm volatile("mov %0, %" ASM_SEG ":%c1" : : "r"(var), "i"(DR_TLS_IMM(imm)));
 
 #    define READ_TLS_SLOT_IMM(imm, var)        \
         IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED()); \
         ASSERT(sizeof(var) == sizeof(void *)); \
-        asm volatile("mov %" ASM_SEG ":%c1, %0" : "=r"(var) : "i"(imm));
+        asm volatile("mov %" ASM_SEG ":%c1, %0" : "=r"(var) : "i"(DR_TLS_IMM(imm)));
 
 #    define WRITE_TLS_INT_SLOT_IMM(imm, var)   \
         IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED()); \
         ASSERT(sizeof(var) == sizeof(int));    \
-        asm volatile("movl %0, %" ASM_SEG ":%c1" : : "r"(var), "i"(imm));
+        asm volatile("movl %0, %" ASM_SEG ":%c1" : : "r"(var), "i"(DR_TLS_IMM(imm)));
 
 #    define READ_TLS_INT_SLOT_IMM(imm, var)    \
         IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED()); \
         ASSERT(sizeof(var) == sizeof(int));    \
-        asm volatile("movl %" ASM_SEG ":%c1, %0" : "=r"(var) : "i"(imm));
+        asm volatile("movl %" ASM_SEG ":%c1, %0" : "=r"(var) : "i"(DR_TLS_IMM(imm)));
 
 /* Widen the signed displacement before using it as an address register. */
-#    define WRITE_TLS_SLOT(offs, var)                   \
-        IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED());          \
-        ASSERT(sizeof(var) == sizeof(void *));          \
-        ASSERT(sizeof(offs) == sizeof(int));            \
-        asm volatile("mov %0, %" ASM_SEG ":(%1)"        \
-                     :                                  \
-                     : "r"(var), "r"((ptr_int_t)(offs)) \
+#    define WRITE_TLS_SLOT(offs, var)                               \
+        IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED());                      \
+        ASSERT(sizeof(var) == sizeof(void *));                      \
+        ASSERT(sizeof(offs) == sizeof(int));                        \
+        asm volatile("mov %0, %" ASM_SEG ":(%1)"                    \
+                     :                                              \
+                     : "r"(var), "r"(DR_TLS_IMM((ptr_int_t)(offs))) \
                      : "memory");
 
-#    define READ_TLS_SLOT(offs, var)             \
-        IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED());   \
-        ASSERT(sizeof(var) == sizeof(void *));   \
-        ASSERT(sizeof(offs) == sizeof(int));     \
-        asm volatile("mov %" ASM_SEG ":(%1), %0" \
-                     : "=r"(var)                 \
-                     : "r"((ptr_int_t)(offs))    \
+#    define READ_TLS_SLOT(offs, var)                      \
+        IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED());            \
+        ASSERT(sizeof(var) == sizeof(void *));            \
+        ASSERT(sizeof(offs) == sizeof(int));              \
+        asm volatile("mov %" ASM_SEG ":(%1), %0"          \
+                     : "=r"(var)                          \
+                     : "r"(DR_TLS_IMM((ptr_int_t)(offs))) \
                      : "memory");
 #elif defined(AARCHXX)
 /* Android needs indirection through a global.  The Android toolchain has
@@ -1906,7 +1923,19 @@ os_timeout(int time_in_milliseconds)
  * whether TLS is initialized (i#2089).
  * We assume alignment does not matter.
  */
+#    ifdef SINGLE_SEGMENT_TLS
+/* A DR TLS outside os_tls_init()'s mapping, with the room below it that the shared
+ * %fs base (DR_TLS_SEG_OFFSET lower) covers: the private libraries' TCB.
+ */
+typedef struct _seg_tls_t {
+    byte below[DR_TLS_SEG_OFFSET];
+    os_local_state_t tls;
+} seg_tls_t;
+static seg_tls_t uninit_seg; /* .tls has .magic == 0 */
+#        define uninit_tls (uninit_seg.tls)
+#    else
 static os_local_state_t uninit_tls; /* has .magic == 0 */
+#    endif
 #endif
 
 static bool
@@ -1979,7 +2008,7 @@ is_thread_tls_initialized(void)
             byte *base = tls_get_fs_gs_segment_base(SEG_TLS);
             ASSERT(tls_global_type == TLS_TYPE_ARCH_PRCTL);
             if (base != (byte *)POINTER_MAX && base != NULL) {
-                os_tls = (os_local_state_t *)base;
+                os_tls = (os_local_state_t *)(base + DR_TLS_SEG_OFFSET);
             }
         }
 #    endif
@@ -2061,7 +2090,8 @@ os_tls_offset(ushort tls_offs)
     /* no ushort truncation issues b/c TLS_LOCAL_STATE_OFFSET is 0 */
     IF_NOT_HAVE_TLS(ASSERT_NOT_REACHED());
     ASSERT(TLS_LOCAL_STATE_OFFSET == 0);
-    return (TLS_LOCAL_STATE_OFFSET + tls_offs IF_X86(IF_MACOS64(+tls_get_dr_offs())));
+    return (TLS_LOCAL_STATE_OFFSET + tls_offs IF_X86(IF_MACOS64(+tls_get_dr_offs())) +
+            DR_TLS_SEG_OFFSET);
 }
 
 /* XXX: Will return NULL if called before os_thread_init(), which sets
@@ -2111,7 +2141,7 @@ get_os_tls_from_dc(dcontext_t *dcontext)
     return (os_local_state_t *)(local_state - offsetof(os_local_state_t, state));
 }
 
-#if defined(AARCHXX) || defined(RISCV64)
+#if defined(AARCHXX) || defined(RISCV64) || defined(SINGLE_SEGMENT_TLS)
 bool
 os_set_app_tls_base(dcontext_t *dcontext, reg_id_t reg, void *base)
 {
@@ -2379,11 +2409,19 @@ os_tls_app_seg_init(os_local_state_t *os_tls, void *segment)
     int i, index;
     our_modify_ldt_t *desc;
 
+#    ifdef SINGLE_SEGMENT_TLS
+    /* The app's selectors are not ours to read, and its %gs is emulated from the
+     * start (a Linux thread starts with a zero %gs base).
+     */
+    os_tls->app_lib_tls_reg = 0;
+    os_tls->app_alt_tls_reg = 0;
+#    else
     os_tls->app_lib_tls_reg = read_thread_register(TLS_REG_LIB);
     os_tls->app_alt_tls_reg = read_thread_register(TLS_REG_ALT);
+#    endif
 #endif
     app_lib_tls_base = get_segment_base(TLS_REG_LIB);
-    app_alt_tls_base = get_segment_base(TLS_REG_ALT);
+    app_alt_tls_base = IF_SINGLE_SEGMENT_TLS_ELSE(NULL, get_segment_base(TLS_REG_ALT));
 
     /* If we're a non-initial thread, tls will be set to the parent's value,
      * or to &uninit_tls (i#2089), both of which will be is_dynamo_address().
@@ -2407,8 +2445,11 @@ os_tls_app_seg_init(os_local_state_t *os_tls, void *segment)
         tls_get_descriptor(i + index, &desc[i]);
     }
 #endif /* X86 */
-    os_tls->os_seg_info.dr_tls_base = segment;
-    os_tls->os_seg_info.priv_alt_tls_base = IF_X86_ELSE(segment, NULL);
+    /* The segment base, which clients add dr_raw_tls_calloc() offsets to. */
+    os_tls->os_seg_info.dr_tls_base = (byte *)segment - DR_TLS_SEG_OFFSET;
+    /* With SINGLE_SEGMENT_TLS DR never loads the other segment. */
+    os_tls->os_seg_info.priv_alt_tls_base =
+        IF_X86_ELSE(IF_SINGLE_SEGMENT_TLS_ELSE(NULL, segment), NULL);
 
     /* now allocate the tls segment for client libraries */
     if (INTERNAL_OPTION(private_loader)) {
@@ -2417,13 +2458,19 @@ os_tls_app_seg_init(os_local_state_t *os_tls, void *segment)
             ptrace_takeover_record_present(get_sys_thread_id())) {
             os_tls->os_seg_info.priv_lib_tls_base =
                 IF_UNIT_TEST_ELSE(os_tls->app_lib_tls_base,
-                                  privload_tls_init(os_tls->app_lib_tls_base, false));
+                                  privload_tls_init(os_tls->app_lib_tls_base,
+                                                    false _IF_SINGLE_SEGMENT_TLS(
+                                                        (byte *)segment -
+                                                        DR_TLS_SEG_OFFSET)));
         } else
 #endif
         {
             os_tls->os_seg_info.priv_lib_tls_base =
                 IF_UNIT_TEST_ELSE(os_tls->app_lib_tls_base,
-                                  privload_tls_init(os_tls->app_lib_tls_base, true));
+                                  privload_tls_init(os_tls->app_lib_tls_base,
+                                                    true _IF_SINGLE_SEGMENT_TLS(
+                                                        (byte *)segment -
+                                                        DR_TLS_SEG_OFFSET)));
         }
     }
 #if defined(X86) && !defined(MACOSX64)
@@ -2447,6 +2494,7 @@ os_tls_init(void)
 #ifdef X86
     ASSERT(TLS_MAGIC_OFFSET_ASM == TLS_MAGIC_OFFSET);
     ASSERT(TLS_SELF_OFFSET_ASM == TLS_SELF_OFFSET);
+    ASSERT(DR_TLS_SEG_OFFSET_ASM == DR_TLS_SEG_OFFSET);
 #endif
 #ifdef HAVE_TLS
     /* We create a 1-page segment with an LDT entry for each thread and load its
@@ -2460,6 +2508,18 @@ os_tls_init(void)
 
     /* MUST zero out dcontext slot so uninit access gets NULL */
     memset(segment, 0, sizeof(os_local_state_t));
+#    elif defined(SINGLE_SEGMENT_TLS)
+    /* DR's TLS is the last page of one mapping whose start privload_tls_init() lays
+     * the private libraries' static TLS and TCB out in, so that the one %fs base,
+     * DR_TLS_SEG_OFFSET below DR's TLS, is also their thread pointer.
+     */
+    byte *segment = heap_mmap(privload_tls_size() + PAGE_SIZE,
+                              MEMPROT_READ | MEMPROT_WRITE,
+                              VMM_SPECIAL_MMAP | VMM_PER_THREAD) +
+        privload_tls_size();
+    ASSERT_MESSAGE(CHKLVL_ASSERTS, "tls segment should not be NULL",
+                   segment != (byte *)privload_tls_size());
+    memset(segment, 0, PAGE_SIZE);
 #    else
     byte *segment = heap_mmap(PAGE_SIZE, MEMPROT_READ | MEMPROT_WRITE,
                               VMM_SPECIAL_MMAP | VMM_PER_THREAD);
@@ -2486,7 +2546,7 @@ os_tls_init(void)
      * even when -no_mangle_app_seg is set.  If -mangle_app_seg is set, this
      * will be overwritten in os_tls_app_seg_init().
      */
-    os_tls->os_seg_info.dr_tls_base = segment;
+    os_tls->os_seg_info.dr_tls_base = segment - DR_TLS_SEG_OFFSET;
     ASSERT(proc_is_cache_aligned((byte *)os_tls->self + TLS_LOCAL_STATE_OFFSET));
     /* Verify that local_state_extended_t should indeed be used. */
     ASSERT(DYNAMO_OPTION(ibl_table_in_tls));
@@ -2561,7 +2621,7 @@ os_tls_thread_exit(local_state_t *local_state)
         }
 #    endif
 
-#    if defined(X86) && defined(X64) && !defined(MACOS)
+#    if defined(X86) && defined(X64) && !defined(MACOS) && !defined(SINGLE_SEGMENT_TLS)
         if (tls_type == TLS_TYPE_ARCH_PRCTL) {
             /* syscall re-sets gs register so re-clear it */
             if (read_thread_register(SEG_TLS) != 0) {
@@ -2597,7 +2657,7 @@ os_tls_exit(local_state_t *local_state, bool other_thread)
     static const ptr_uint_t zero = 0;
 #    endif /* X86 */
     /* We can't read from fs: as we can be called from other threads */
-#    if defined(X86) && !defined(MACOS64)
+#    if defined(X86) && !defined(MACOS64) && !defined(SINGLE_SEGMENT_TLS)
     /* If the MSR is in use, writing to the reg faults.  We rely on it being 0
      * to indicate that.
      */
@@ -2619,7 +2679,13 @@ os_tls_exit(local_state_t *local_state, bool other_thread)
     /* ASSUMPTION: local_state_t is laid out at same start as local_state_extended_t */
     os_local_state_t *os_tls =
         (os_local_state_t *)(((byte *)local_state) - offsetof(os_local_state_t, state));
+#        ifdef SINGLE_SEGMENT_TLS
+    /* With the private libraries' TLS below it (privload_tls_exit() leaves it). */
+    heap_munmap((byte *)os_tls->self - privload_tls_size(),
+                privload_tls_size() + PAGE_SIZE, VMM_SPECIAL_MMAP | VMM_PER_THREAD);
+#        else
     heap_munmap(os_tls->self, PAGE_SIZE, VMM_SPECIAL_MMAP | VMM_PER_THREAD);
+#        endif
 #    endif
 #else
     global_heap_free(tls_table, MAX_THREADS * sizeof(tls_slot_t) HEAPACCT(ACCT_OTHER));
@@ -2690,7 +2756,7 @@ os_tls_calloc(DR_PARAM_OUT uint *offset, uint num_slots, uint alignment)
     if (count >= num_slots) {
         for (i = 0; i < num_slots; i++)
             client_tls_allocated[i + start] = true;
-        *offset = offs + start * sizeof(void *);
+        *offset = offs + start * sizeof(void *) + DR_TLS_SEG_OFFSET;
         res = true;
     }
     d_r_mutex_unlock(&client_tls_lock);
@@ -2700,7 +2766,7 @@ os_tls_calloc(DR_PARAM_OUT uint *offset, uint num_slots, uint alignment)
 void
 os_tls_client_layout(DR_PARAM_OUT uint *first_offset, DR_PARAM_OUT uint64 *in_use)
 {
-    *first_offset = offsetof(os_local_state_t, client_tls);
+    *first_offset = offsetof(os_local_state_t, client_tls) + DR_TLS_SEG_OFFSET;
     *in_use = 0;
     d_r_mutex_lock(&client_tls_lock);
     for (uint i = 0; i < MAX_NUM_CLIENT_TLS && i < 64; i++) {
@@ -2714,7 +2780,8 @@ bool
 os_tls_cfree(uint offset, uint num_slots)
 {
     uint i;
-    uint offs = (offset - offsetof(os_local_state_t, client_tls)) / sizeof(void *);
+    uint offs = (offset - DR_TLS_SEG_OFFSET - offsetof(os_local_state_t, client_tls)) /
+        sizeof(void *);
     bool ok = true;
     d_r_mutex_lock(&client_tls_lock);
     for (i = 0; i < num_slots; i++) {
@@ -2829,8 +2896,14 @@ os_thread_exit(dcontext_t *dcontext, bool other_thread)
             os_set_dr_tls_base(dcontext, NULL, (byte *)&uninit_tls);
         }
         /* We have to free in release build too b/c "local unprotected" is global. */
+#ifdef SINGLE_SEGMENT_TLS
+        HEAP_TYPE_FREE(dcontext,
+                       (seg_tls_t *)((byte *)ostd->clone_tls - offsetof(seg_tls_t, tls)),
+                       seg_tls_t, ACCT_THREAD_MGT, UNPROTECTED);
+#else
         HEAP_TYPE_FREE(dcontext, ostd->clone_tls, os_local_state_t, ACCT_THREAD_MGT,
                        UNPROTECTED);
+#endif
     }
 #endif
 
@@ -2991,8 +3064,15 @@ os_swap_dr_tls(dcontext_t *dcontext, bool to_app)
         os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
         os_local_state_t *cur_tls = get_os_tls_from_dc(dcontext);
         if (ostd->clone_tls == NULL) {
+#    ifdef SINGLE_SEGMENT_TLS
+            ostd->clone_tls =
+                &((seg_tls_t *)HEAP_TYPE_ALLOC(dcontext, seg_tls_t, ACCT_THREAD_MGT,
+                                               UNPROTECTED))
+                     ->tls;
+#    else
             ostd->clone_tls = (os_local_state_t *)HEAP_TYPE_ALLOC(
                 dcontext, os_local_state_t, ACCT_THREAD_MGT, UNPROTECTED);
+#    endif
             LOG(THREAD, LOG_THREADS, 2, "TLS copy is " PFX "\n", ostd->clone_tls);
         }
         /* Leave no window where a prior uninit child could read valid magic by
@@ -3007,10 +3087,11 @@ os_swap_dr_tls(dcontext_t *dcontext, bool to_app)
         /* i#2089: restore the parent's DR TLS */
         os_local_state_t *real_tls = get_os_tls_from_dc(dcontext);
         /* For dr_app_start we can end up here with nothing to do, so we check. */
-        if (get_segment_base(SEG_TLS) != (byte *)real_tls) {
+        if (get_segment_base(SEG_TLS) + DR_TLS_SEG_OFFSET != (byte *)real_tls) {
             DEBUG_DECLARE(os_thread_data_t *ostd =
                               (os_thread_data_t *)dcontext->os_field);
-            ASSERT(get_segment_base(SEG_TLS) == (byte *)ostd->clone_tls);
+            ASSERT(get_segment_base(SEG_TLS) + DR_TLS_SEG_OFFSET ==
+                   (byte *)ostd->clone_tls);
             /* We assume there's no need to copy the scratch slots back */
             os_set_dr_tls_base(dcontext, real_tls, (byte *)real_tls);
         }
@@ -3387,7 +3468,12 @@ os_get_dr_tls_base(dcontext_t *dcontext)
 bool
 os_should_swap_state(void)
 {
-#ifdef X86
+#if defined(X86) && defined(SINGLE_SEGMENT_TLS)
+    /* Swapping %fs to the app's base would take DR's TLS away too: a thread keeps
+     * DR's segment while under DR (going native or detaching is not supported).
+     */
+    return false;
+#elif defined(X86)
     /* -private_loader currently implies -mangle_app_seg, but let's be safe. */
     return (INTERNAL_OPTION(mangle_app_seg) && INTERNAL_OPTION(private_loader));
 #elif defined(AARCHXX) || defined(RISCV64)
@@ -7974,6 +8060,12 @@ os_get_app_thread_area(dcontext_t *dcontext, our_modify_ldt_t *user_desc)
 static bool
 os_switch_lib_tls(dcontext_t *dcontext, bool to_app)
 {
+#ifdef SINGLE_SEGMENT_TLS
+    /* The private libraries' segment is DR's: the app's %fs base only exists in
+     * DR's TLS (a CLONE_SETTLS child gets its own from the kernel).
+     */
+    return true;
+#endif
     return os_switch_seg_to_context(dcontext, LIB_SEG_TLS, to_app);
 }
 
@@ -7995,7 +8087,7 @@ os_switch_seg_to_base(dcontext_t *dcontext, os_local_state_t *os_tls, reg_id_t s
         LOG(GLOBAL, LOG_THREADS, 2,
             "%s %s: arch_prctl successful for thread " TIDFMT " base " PFX "\n",
             __FUNCTION__, to_app ? "to app" : "to DR", d_r_get_thread_id(), base);
-        if (seg == SEG_TLS && base == NULL) {
+        if (seg == SEG_TLS && base == NULL && !IF_SINGLE_SEGMENT_TLS_ELSE(true, false)) {
             /* Set the selector to 0 so we don't think TLS is available. */
             /* XXX i#107: Still assumes app isn't using SEG_TLS. */
             reg_t zero = 0;
@@ -8083,7 +8175,8 @@ os_set_dr_tls_base(dcontext_t *dcontext, os_local_state_t *tls, byte *base)
         ASSERT(dcontext != NULL);
         tls = get_os_tls_from_dc(dcontext);
     }
-    return os_switch_seg_to_base(dcontext, tls, SEG_TLS, false, base);
+    /* base is DR's TLS, DR_TLS_SEG_OFFSET past the segment base. */
+    return os_switch_seg_to_base(dcontext, tls, SEG_TLS, false, base - DR_TLS_SEG_OFFSET);
 }
 #endif /* X86 */
 
@@ -8352,6 +8445,24 @@ handle_clone_pre(dcontext_t *dcontext)
                                        sys_param_addr(dcontext, SYSCALL_PARAM_CLONE_STACK),
                                        NULL, NULL);
         }
+#    ifdef SINGLE_SEGMENT_TLS
+        if (TESTANY(CLONE_SETTLS, flags)) {
+            /* The kernel would point the child's %fs, which is DR's too, at the app's
+             * TLS.  The child starts on DR's segment instead, like a child without
+             * the flag, and DR emulates the app's base.  The flag comes back in the
+             * parent's register post-syscall and in the child's from its record.
+             */
+            if (dcontext->sys_num == SYS_clone3) {
+                set_clone_record_app_lib_tls_base(
+                    crec, (void *)(ptr_uint_t)dr_clone_args->tls);
+                dr_clone_args->flags &= ~CLONE_SETTLS;
+            } else {
+                set_clone_record_app_lib_tls_base(
+                    crec, (void *)sys_param(dcontext, 4 /* clone's tls */));
+                *sys_param_addr(dcontext, 0) &= ~(reg_t)CLONE_SETTLS;
+            }
+        }
+#    endif
         if (TESTANY(CLONE_VFORK, flags))
             vfork_child_claim(dcontext, crec, flags);
         /* A vfork child too: a signal before its signal state exists would take the
@@ -8385,6 +8496,10 @@ handle_clone_pre(dcontext_t *dcontext)
                 dcontext->sys_param2 = 0;
             }
         }
+        /* XXX: with SINGLE_SEGMENT_TLS a fork with CLONE_SETTLS would point the
+         * child's DR segment at the app's TLS.  No libc does this.
+         */
+        IF_SINGLE_SEGMENT_TLS(ASSERT_CURIOSITY(!TESTANY(CLONE_SETTLS, flags)));
         os_fork_pre(dcontext);
     }
     return true;
@@ -9556,6 +9671,21 @@ pre_system_call(dcontext_t *dcontext)
 
 #    if defined(X86) && defined(X64)
     case SYS_arch_prctl: {
+#        ifdef SINGLE_SEGMENT_TLS
+        /* The kernel must not change the one segment: the app's bases live in
+         * DR's TLS, where mangle_seg_ref() reads them.
+         */
+        reg_t res;
+        if (tls_emulate_arch_prctl(dcontext, (int)sys_param(dcontext, 0),
+                                   sys_param(dcontext, 1), &res)) {
+            execute_syscall = false;
+            if ((ptr_int_t)res < 0)
+                set_failure_return_val(dcontext, (uint)(-(ptr_int_t)res));
+            else
+                set_success_return_val(dcontext, res);
+            break;
+        }
+#        endif
         /* we handle arch_prctl in post_syscall */
         dcontext->sys_param0 = sys_param(dcontext, 0);
         dcontext->sys_param1 = sys_param(dcontext, 1);
@@ -10530,6 +10660,10 @@ post_system_call(dcontext_t *dcontext)
             } else if (sysnum == SYS_clone) {
                 set_syscall_param(dcontext, SYSCALL_PARAM_CLONE_STACK,
                                   dcontext->sys_param1);
+#    ifdef SINGLE_SEGMENT_TLS
+                /* The flags may have lost CLONE_SETTLS (handle_clone_pre()). */
+                set_syscall_param(dcontext, 0, dcontext->sys_param0);
+#    endif
             }
             if (TESTANY(CLONE_VFORK, cflags))
                 cleanup_after_vfork_child_death(dcontext, MCXT_SYSCALL_RES(mc));

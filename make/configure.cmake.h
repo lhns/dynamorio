@@ -118,6 +118,7 @@
 #    undef ANNOTATIONS
 #endif
 #cmakedefine HAVE_RSEQ
+#cmakedefine SINGLE_SEGMENT_TLS
 #cmakedefine HAVE_HALF_FLOAT
 
 /* typedef conflicts */

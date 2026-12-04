@@ -404,6 +404,13 @@ tls_min_index(void);
 #    if defined(LINUX) && defined(X64)
 void
 tls_handle_post_arch_prctl(dcontext_t *dcontext, int code, reg_t base);
+#    ifdef SINGLE_SEGMENT_TLS
+/* Emulates the app's arch_prctl segment requests without the kernel.  Returns
+ * whether code was one; *res is the return value (negative errno on failure).
+ */
+bool
+tls_emulate_arch_prctl(dcontext_t *dcontext, int code, reg_t arg, reg_t *res);
+#    endif
 #    endif
 
 #    if defined(MACOS) && !defined(X64)

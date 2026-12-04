@@ -80,6 +80,18 @@
 #        define LIB_SEG_TLS SEG_GS /* libc+loader tls */
 #        define STR_SEG "gs"
 #        define STR_LIB_SEG "gs"
+#    elif defined(X64) && defined(SINGLE_SEGMENT_TLS)
+/* One segment for everything, for sandboxes that own %gs: %fs points at the private
+ * libraries' TCB and DR's TLS sits DR_TLS_SEG_OFFSET above it in the same mapping.
+ * The app's own %fs and %gs uses are mangled (-mangle_app_seg) and its segment bases
+ * live in DR's TLS.
+ */
+#        define SEG_TLS SEG_FS
+#        define ASM_SEG "%fs"
+#        define LIB_SEG_TLS SEG_FS
+#        define LIB_ASM_SEG "%fs"
+#        define STR_SEG "fs"
+#        define STR_LIB_SEG "fs"
 #    elif defined(X64)
 #        define SEG_TLS SEG_GS
 #        define ASM_SEG "%gs"
@@ -131,7 +143,22 @@
 #endif /* X86/ARM */
 
 #define TLS_REG_LIB LIB_SEG_TLS /* TLS reg commonly used by libraries in Linux */
-#define TLS_REG_ALT SEG_TLS     /* spare TLS reg, used by DR in X86 Linux */
+#ifdef SINGLE_SEGMENT_TLS
+#    define TLS_REG_ALT SEG_GS /* the app's other segment, emulated: DR never uses it */
+/* Distance from the shared %fs base (the private libraries' thread pointer) to DR's
+ * TLS: the TCB room privload_tls_init() reserves above the thread pointer.
+ */
+#    define DR_TLS_SEG_OFFSET 0x1000
+#    define IF_SINGLE_SEGMENT_TLS(x) x
+#    define _IF_SINGLE_SEGMENT_TLS(x) , x
+#    define IF_SINGLE_SEGMENT_TLS_ELSE(x, y) x
+#else
+#    define TLS_REG_ALT SEG_TLS /* spare TLS reg, used by DR in X86 Linux */
+#    define DR_TLS_SEG_OFFSET 0
+#    define IF_SINGLE_SEGMENT_TLS(x)
+#    define _IF_SINGLE_SEGMENT_TLS(x)
+#    define IF_SINGLE_SEGMENT_TLS_ELSE(x, y) y
+#endif
 
 #ifdef X86
 #    define DR_REG_SYSNUM REG_EAX /* not XAX */
@@ -260,7 +287,7 @@ os_dump_core_live(dcontext_t *dcontext, char *output_directory DR_PARAM_IN,
                   char *path DR_PARAM_OUT, size_t path_sz);
 #endif
 
-#if defined(AARCHXX) || defined(RISCV64)
+#if defined(AARCHXX) || defined(RISCV64) || defined(SINGLE_SEGMENT_TLS)
 bool
 os_set_app_tls_base(dcontext_t *dcontext, reg_id_t reg, void *base);
 #endif
@@ -635,9 +662,14 @@ get_clone_record_isa_mode(void *record);
 
 void
 set_thread_register_from_clone_record(void *record);
-
+#endif
+#if defined(AARCHXX) || defined(RISCV64) || defined(SINGLE_SEGMENT_TLS)
 void
 set_app_lib_tls_base_from_clone_record(dcontext_t *dcontext, void *record);
+#endif
+#ifdef SINGLE_SEGMENT_TLS
+void
+set_clone_record_app_lib_tls_base(void *record, void *base);
 #endif
 
 void

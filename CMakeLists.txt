@@ -440,6 +440,18 @@ endif ()
 # TODO i#4819: Remove the define and replace with a runtime option.
 option(ANNOTATIONS "annotations" ${ANNOTATIONS_DEFAULT})
 
+# x86-64 Linux only: DR's TLS, its private libraries' TLS and the application's TLS all
+# live in %fs, and DR never reads or writes %gs.  For sandboxes that own %gs (gVisor on
+# Windows, where %gs is the stub process's TEB).  Such a build also runs application
+# system calls from a syscall instruction in libdynamorio's text and marks libdynamorio
+# with an ELF note, so a sandbox that rewrites syscalls in file-backed text can tell it
+# apart from the application.
+option(SINGLE_SEGMENT_TLS "x86-64 Linux: keep all TLS in %fs and never use %gs" OFF)
+mark_as_advanced(SINGLE_SEGMENT_TLS)
+if (SINGLE_SEGMENT_TLS AND NOT (LINUX AND X86 AND X64))
+  message(FATAL_ERROR "SINGLE_SEGMENT_TLS is only supported on x86-64 Linux")
+endif ()
+
 if (WIN32)
   # xref PR 192750 - runregression uses this to avoid over-ssh pdb issues
   option(GENERATE_PDBS "generate Windows debug information" ON)

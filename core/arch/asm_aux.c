@@ -310,7 +310,7 @@ new_thread_setup(priv_mcontext_t *mc)
     os_new_thread_inited(crec);
     dcontext = get_thread_private_dcontext();
     ASSERT(dcontext != NULL);
-#    if defined(AARCHXX) || defined(RISCV64)
+#    if defined(AARCHXX) || defined(RISCV64) || defined(SINGLE_SEGMENT_TLS)
     set_app_lib_tls_base_from_clone_record(dcontext, crec);
 #    endif
 #    ifdef ARM

@@ -60,6 +60,11 @@
 #  endif
 #  define TLS_APP_SELF_OFFSET_ASM  8
 # endif
+# ifdef SINGLE_SEGMENT_TLS
+#  define DR_TLS_SEG_OFFSET_ASM 0x1000 /* keep in sync w/ DR_TLS_SEG_OFFSET */
+# else
+#  define DR_TLS_SEG_OFFSET_ASM 0
+# endif
 #endif
 
 #endif /* _OS_ASM_DEFINES_ASM_ */

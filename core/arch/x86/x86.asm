@@ -1208,6 +1208,35 @@ GLOBAL_LABEL(xfer_to_new_libdr:)
         END_FUNC(xfer_to_new_libdr)
 #endif /* LINUX */
 
+#ifdef SINGLE_SEGMENT_TLS
+/* The syscall instructions of the gencode do_syscall and do_clone_syscall (see
+ * arch.h).  The nop is room for a host to rewrite the syscall in place; the CFI
+ * marks the bytes as code for such a host.  The return targets are in DR's data.
+ */
+        DECLARE_FUNC(single_segment_do_syscall)
+GLOBAL_LABEL(single_segment_do_syscall:)
+        .cfi_startproc
+        RAW(0f) RAW(1f) RAW(44) RAW(00) RAW(00) /* nopl 0x0(%rax,%rax,1) */
+        syscall
+        jmp      PTRSZ SYMREF(single_segment_do_syscall_ret)
+        .cfi_endproc
+        END_FUNC(single_segment_do_syscall)
+
+        DECLARE_FUNC(single_segment_do_clone_syscall)
+GLOBAL_LABEL(single_segment_do_clone_syscall:)
+        .cfi_startproc
+        RAW(0f) RAW(1f) RAW(44) RAW(00) RAW(00) /* nopl 0x0(%rax,%rax,1) */
+        syscall
+        jmp      PTRSZ SYMREF(single_segment_do_clone_syscall_ret)
+        .cfi_endproc
+        END_FUNC(single_segment_do_clone_syscall)
+
+        DECLARE_FUNC(single_segment_syscalls_end)
+GLOBAL_LABEL(single_segment_syscalls_end:)
+        ret
+        END_FUNC(single_segment_syscalls_end)
+#endif
+
 /* while with pre-2.6.9 kernels we were able to rely on the kernel's
  * default sigreturn code sequence and be more platform independent,
  * case 6700 necessitates having our own code, which for now, like
@@ -2427,7 +2456,7 @@ GLOBAL_LABEL(safe_read_tls_magic:)
          * using it as a prefix:
          */
         SEG_TLS
-        mov      eax, DWORD [TLS_MAGIC_OFFSET_ASM]
+        mov      eax, DWORD [TLS_MAGIC_OFFSET_ASM + DR_TLS_SEG_OFFSET_ASM]
 ADDRTAKEN_LABEL(safe_read_tls_magic_recover:)
         /* our signal handler sets xax to 0 for us on a fault */
         ret
@@ -2437,7 +2466,7 @@ ADDRTAKEN_LABEL(safe_read_tls_magic_recover:)
 GLOBAL_LABEL(safe_read_tls_self:)
         /* see comment in safe_read_tls_magic */
         SEG_TLS
-        mov      REG_XAX, PTRSZ [TLS_SELF_OFFSET_ASM]
+        mov      REG_XAX, PTRSZ [TLS_SELF_OFFSET_ASM + DR_TLS_SEG_OFFSET_ASM]
 ADDRTAKEN_LABEL(safe_read_tls_self_recover:)
         /* our signal handler sets xax to 0 for us on a fault */
         ret

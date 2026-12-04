@@ -439,9 +439,14 @@ ASSUME fs:_DATA @N@\
 #  define REG_R13 r13
 #  define REG_R14 r14
 #  define REG_R15 r15
-#  define SEG_TLS gs /* keep in sync w/ {unix,win32}/os_exports.h defines */
-#  if defined(UNIX) && !defined(MACOS)
-#   define LIB_SEG_TLS fs /* keep in sync w/ unix/os_exports.h defines */
+#  ifdef SINGLE_SEGMENT_TLS
+#   define SEG_TLS fs /* keep in sync w/ unix/os_exports.h defines */
+#   define LIB_SEG_TLS fs
+#  else
+#   define SEG_TLS gs /* keep in sync w/ {unix,win32}/os_exports.h defines */
+#   if defined(UNIX) && !defined(MACOS)
+#    define LIB_SEG_TLS fs /* keep in sync w/ unix/os_exports.h defines */
+#   endif
 #  endif
 # else /* 32-bit */
 #  define REG_XAX eax

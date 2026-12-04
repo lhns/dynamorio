@@ -536,7 +536,15 @@ os_request_live_coredump(const char *msg);
 
 /* in loader.c */
 void *
-privload_tls_init(void *app_tp, bool use_safe_read);
+privload_tls_init(void *app_tp, bool use_safe_read _IF_SINGLE_SEGMENT_TLS(byte *dr_tp));
+
+#ifdef SINGLE_SEGMENT_TLS
+/* The size of the private TLS mapping, which ends DR_TLS_SEG_OFFSET past the
+ * thread pointer.
+ */
+size_t
+privload_tls_size(void);
+#endif
 void
 privload_tls_exit(void *dr_tp);
 #ifdef ANDROID
