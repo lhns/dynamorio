@@ -1981,7 +1981,12 @@ set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler)
      * alt stack: seems too corner-case to be worth increasing stack size.
      */
     kernel_sigdelset(&act->mask, SIGSEGV);
-    if (sig == SUSPEND_SIGNAL || sig == SIGSEGV)
+    /* Not our suspend signal: it is real-time, so the app's own queue, and the
+     * kernel stacks a frame for each queued one before our handler runs, which
+     * overflows the sigstack.  Blocked in its own handler, they come one at a
+     * time; handle_suspend_signal() unblocks the app's mask while it waits.
+     */
+    if (sig == SIGSEGV)
         act->flags |= SA_NODEFER;
     /* Sigset is a 1 or 2 elt array of longs on X64/X86.  Treat as 2 elt of
      * uint32. */
