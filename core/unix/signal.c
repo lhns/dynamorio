@@ -177,6 +177,9 @@ sig_is_real_time(int sig)
 #define APP_HAS_SIGSTACK(info) \
     ((info)->app_sigstack.ss_sp != NULL && (info)->app_sigstack.ss_flags != SS_DISABLE)
 
+/* Set while reraise_from_dispatch() builds the app's frame. */
+static bool reraising_from_dispatch;
+
 /* Under normal circumstances the app's action[] entry is lazily initialized when the
  * app registers a signal handler, but during detach there are points where we
  * are still intercepting signals after action[sig] has been set to
@@ -4080,7 +4083,8 @@ fixup_rtframe_pointers(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
             f_new->pretcode = (char *)dynamorio_sigreturn;
 #    else
 #        ifdef X64
-        ASSERT(!for_app || doing_detach); /* detach uses a frame to go native */
+        /* Detach and a re-raise (reraise_from_dispatch()) use a frame to go native. */
+        ASSERT(!for_app || doing_detach || reraising_from_dispatch);
 #        else
         /* only point at retcode if old one was -- with newer OS, points at
          * vsyscall page and there is no restorer, yet stack restorer code left
@@ -7631,6 +7635,61 @@ os_terminate_via_signal(dcontext_t *dcontext, terminate_flags_t flags, int sig)
     ASSERT_NOT_REACHED();
 }
 
+/* A fatal signal delayed to dispatch (one the app sent itself: abort, raise) ends the
+ * process from the app's context, as natively, so its core shows the app's pc (just
+ * past the syscall that sent it) rather than ours.  The app's frame is built while
+ * DR still runs; after the exit every signal is blocked, the signal requeued with its
+ * siginfo at its default action, and a sigreturn onto the frame unblocks it: the
+ * kernel takes it before any app instruction runs.  The requeue waits for the exit,
+ * which can restore the signal mask (a debug build does).  Should the signal not be
+ * pending at its default action then (an init ignores it), the process exits with the
+ * status a shell shows for it: the app never runs on without DR.  Our dstack outlives
+ * the exit: a thread's own is not freed, so the heap holding it is not released.
+ */
+static void
+reraise_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *frame)
+{
+#if defined(LINUX) && defined(X86) && defined(X64)
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (!is_last_thread_group())
+        return;
+    reraising_from_dispatch = true;
+    byte *sp = get_sigstack_frame_ptr(dcontext, info, sig, frame);
+    copy_frame_to_stack(dcontext, info, sig, frame, sp, true /*from_pending*/);
+    reraising_from_dispatch = false;
+    /* On the app's stack, so it outlives the exit. */
+    sigframe_rt_t *app_frame = (sigframe_rt_t *)sp;
+    kernel_sigdelset(&app_frame->uc.uc_sigmask, sig);
+    LOG(THREAD, LOG_ASYNCH, 1, "Raising signal %d from the app's context\n", sig);
+    dynamo_process_exit();
+    /* Nothing of the dcontext from here on: a debug build has freed it. */
+    kernel_sigset_t all, pending;
+    kernel_sigfillset(&all);
+    sigprocmask_syscall(SIG_SETMASK, &all, NULL, sizeof(all));
+    kernel_sigaction_t act;
+    memset(&act, 0, sizeof(act));
+    act.handler = (handler_t)SIG_DFL;
+    if (sigaction_syscall(sig, &act, NULL) != 0 ||
+        dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                          get_sys_thread_id(), sig, &app_frame->info) != 0 ||
+        dynamorio_syscall(SYS_rt_sigpending, 2, &pending, sizeof(pending)) != 0 ||
+        !kernel_sigismember(&pending, sig) || sigaction_syscall(sig, NULL, &act) != 0 ||
+        act.handler != (handler_t)SIG_DFL)
+        dynamorio_syscall(SYS_exit_group, 1, 128 + sig);
+    byte *xsp_for_sigreturn = sp + sizeof(char *); /* Past pretcode. */
+    void (*asm_jmp_tgt)(void) = dynamorio_sigreturn;
+    /* One statement, both in registers: an operand addressed off xsp would be read
+     * from the app's frame once xsp moved.
+     */
+    asm volatile("mov  %0, %%" ASM_XSP "\n\t"
+                 "jmp  *%1"
+                 :
+                 : "r"(xsp_for_sigreturn), "r"(asm_jmp_tgt)
+                 : "memory");
+    ASSERT_NOT_REACHED();
+#endif
+}
+
 static bool
 execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                        sigcontext_t *sc_orig, bool from_dispatch, bool forged)
@@ -7735,6 +7794,8 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                 KSTOP_NOT_MATCHING_NOT_PROPAGATED(dispatch_num_exits);
                 if (is_couldbelinking(dcontext)) /* won't be for SYS_kill (i#1159) */
                     enter_nolinking(dcontext, NULL, false);
+                if (from_dispatch && !forged)
+                    reraise_from_dispatch(dcontext, sig, frame);
                 /* we could be on sigstack so call this version: */
                 terminate_via_kill_from_anywhere(dcontext, sig);
                 ASSERT_NOT_REACHED();
