@@ -8004,6 +8004,12 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
             RSTATS_INC(num_signals_rerouted);
         }
         d_r_mutex_unlock(&tgt_info->sigblocked_lock);
+        /* One process-wide signal goes to one thread: a copy to every unmasked thread
+         * delivers it to the app several times, and a copy that lands on a thread in
+         * its handler is rerouted again.
+         */
+        if (found)
+            break;
     }
     d_r_mutex_unlock(&thread_initexit_lock);
     if (was_linking)
