@@ -2143,6 +2143,23 @@ handle_system_call(dcontext_t *dcontext)
             ASSERT((!is_sigreturn_syscall(dcontext) &&
                     !was_thread_create_syscall(dcontext)) ||
                    !is_ignorable);
+#        if defined(LINUX) && defined(X86) && defined(X64)
+            /* Also on a repeat: a signal that came in while we got here ended the
+             * previous enter_fcache() at its check.
+             */
+            if (!is_ignorable && dcontext->signals_pending > 0 &&
+                signal_interrupt_syscall_before_entry(dcontext)) {
+                /* A blocking syscall with a signal pending: it ends with EINTR
+                 * without being entered, as natively (i#6105).
+                 */
+                KSTOP(syscall_fcache);
+                dcontext->whereami = DR_WHERE_DISPATCH;
+                handle_post_system_call(dcontext);
+                receive_pending_signal(dcontext);
+                SELF_PROTECT_LOCAL(dcontext, READONLY);
+                return;
+            }
+#        endif
             if (!is_ignorable && dcontext->signals_pending > 0)
                 dcontext->signals_pending = -1;
 #    endif

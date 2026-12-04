@@ -6753,6 +6753,91 @@ syscall_restart_keeps_timing(int sysnum)
     return false;
 }
 
+/* Whether the app's syscall that is about to run (dcontext->sys_num, with its arguments
+ * in the mcontext) can wait indefinitely and so must end with EINTR when a signal for the
+ * app is pending before it starts, as natively: the kernel checks for a pending signal
+ * when a blocking syscall is about to sleep.  Other syscalls do not wait for an event, so
+ * they run to the end, as they do natively, with the signal delivered after.  Reads and
+ * writes of regular files are among them, as those never end with EINTR.
+ */
+bool
+os_syscall_may_block(dcontext_t *dcontext)
+{
+    switch (dcontext->sys_num) {
+    case SYS_futex:
+    case SYS_poll:
+    case SYS_ppoll:
+    case SYS_select:
+    case SYS_pselect6:
+    case SYS_epoll_wait:
+    case SYS_epoll_pwait:
+#    ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+#    endif
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+    case SYS_wait4:
+    case SYS_waitid:
+    case SYS_pause:
+    case SYS_rt_sigsuspend:
+    case SYS_rt_sigtimedwait:
+    case SYS_recvfrom:
+    case SYS_recvmsg:
+    case SYS_recvmmsg:
+    case SYS_accept:
+    case SYS_accept4:
+    case SYS_connect:
+    case SYS_sendto:
+    case SYS_sendmsg:
+    case SYS_sendmmsg:
+    case SYS_msgrcv:
+    case SYS_msgsnd:
+    case SYS_semop:
+    case SYS_semtimedop:
+    case SYS_flock: return true;
+    case SYS_fcntl: {
+        int cmd = (int)sys_param(dcontext, 1);
+        return cmd == F_SETLKW || cmd == 38 /*F_OFD_SETLKW*/;
+    }
+    case SYS_read:
+    case SYS_readv:
+    case SYS_write:
+    case SYS_writev: {
+        struct stat64 st;
+        if (dynamorio_syscall(SYS_fstat, 2, (int)sys_param(dcontext, 0), &st) != 0)
+            return false;
+        return !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISBLK(st.st_mode);
+    }
+    }
+    return false;
+}
+
+/* For a syscall os_syscall_may_block() found that we end with EINTR without having run
+ * it (a signal came in before it began): what the kernel writes when it does that.
+ * nanosleep tells the app how much of its sleep is left, all of it here.  The others
+ * have nothing to write.
+ */
+void
+os_syscall_not_entered(dcontext_t *dcontext)
+{
+    os_timespec_t req;
+    void *rem = NULL;
+    switch (dcontext->sys_num) {
+    case SYS_nanosleep:
+        if (d_r_safe_read((void *)sys_param(dcontext, 0), sizeof(req), &req))
+            rem = (void *)sys_param(dcontext, 1);
+        break;
+    case SYS_clock_nanosleep:
+        /* An absolute sleep has no remainder. */
+        if ((sys_param(dcontext, 1) & 1 /*TIMER_ABSTIME*/) == 0 &&
+            d_r_safe_read((void *)sys_param(dcontext, 2), sizeof(req), &req))
+            rem = (void *)sys_param(dcontext, 3);
+        break;
+    }
+    if (rem != NULL)
+        safe_write_ex(rem, sizeof(req), &req, NULL);
+}
+
 /* From pre_system_call(): a new syscall, or the restart of one. */
 static void
 syscall_restart_pre(dcontext_t *dcontext)

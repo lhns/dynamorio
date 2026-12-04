@@ -451,6 +451,13 @@ bool
 is_indirect_branch_lookup_routine(dcontext_t *dcontext, cache_pc pc);
 bool
 in_generated_routine(dcontext_t *dcontext, cache_pc pc);
+
+/* Whether pc is in fcache_enter after its pending-signal check, where a thread is on its
+ * way into the cache (or into do_syscall for an app syscall) and a signal that arrives
+ * is not noticed before it gets there.
+ */
+bool
+in_fcache_enter_unchecked(dcontext_t *dcontext, cache_pc pc);
 bool
 in_fcache_return(dcontext_t *dcontext, cache_pc pc);
 bool

@@ -274,6 +274,30 @@ move_to_start_of_cache_line(dr_isa_mode_t isa_mode, byte *pc)
 #define GENCODE_COMMIT_SIZE \
     ((size_t)(ALIGN_FORWARD(sizeof(generated_code_t), PAGE_SIZE) + PAGE_SIZE))
 
+/* fcache_enter starts with a check of dcontext->signals_pending that returns to the
+ * caller; the first ret ends it.  Everything after is the register restore and the jump
+ * to the target.  Found by decoding as the emitter does not return the label.
+ */
+static byte *
+find_fcache_enter_checked(byte *start)
+{
+#if defined(X86) && defined(UNIX)
+    byte *pc = start;
+    instr_t instr;
+    instr_init(GLOBAL_DCONTEXT, &instr);
+    for (int i = 0; i < 16 && pc != NULL; i++) {
+        instr_reset(GLOBAL_DCONTEXT, &instr);
+        pc = decode(GLOBAL_DCONTEXT, pc, &instr);
+        if (pc != NULL && instr_get_opcode(&instr) == OP_ret) {
+            instr_free(GLOBAL_DCONTEXT, &instr);
+            return pc;
+        }
+    }
+    instr_free(GLOBAL_DCONTEXT, &instr);
+#endif
+    return NULL;
+}
+
 static byte *
 check_size_and_cache_line(dr_isa_mode_t isa_mode, generated_code_t *code, byte *pc)
 {
@@ -328,6 +352,7 @@ shared_gencode_emit(generated_code_t *gencode _IF_X86_64(bool x86_mode))
     pc = check_size_and_cache_line(isa_mode, gencode, pc);
     gencode->fcache_enter = pc;
     pc = emit_fcache_enter_shared(GLOBAL_DCONTEXT, gencode, pc);
+    gencode->fcache_enter_checked = find_fcache_enter_checked(gencode->fcache_enter);
     pc = check_size_and_cache_line(isa_mode, gencode, pc);
     gencode->fcache_return = pc;
     pc = emit_fcache_return_shared(GLOBAL_DCONTEXT, gencode, pc);
@@ -1286,6 +1311,7 @@ arch_thread_init(dcontext_t *dcontext)
     pc = check_size_and_cache_line(isa_mode, code, pc);
     code->fcache_enter = pc;
     pc = emit_fcache_enter(dcontext, code, pc);
+    code->fcache_enter_checked = find_fcache_enter_checked(code->fcache_enter);
     pc = check_size_and_cache_line(isa_mode, code, pc);
     code->fcache_return = pc;
     pc = emit_fcache_return(dcontext, code, pc);
@@ -1783,6 +1809,14 @@ in_generated_shared_routine(dcontext_t *dcontext, cache_pc pc)
                        pc < (cache_pc)(shared_code_x86_to_x64->commit_end_pc)));
     }
     return false;
+}
+
+bool
+in_fcache_enter_unchecked(dcontext_t *dcontext, cache_pc pc)
+{
+    generated_code_t *code = THREAD_GENCODE(dcontext);
+    return code->fcache_enter_checked != NULL && pc >= code->fcache_enter_checked &&
+        pc < code->fcache_return;
 }
 
 bool

@@ -5460,6 +5460,41 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 ostd->syscall_eintr_by_us = true;
 #endif
             }
+#if defined(LINUX) && defined(X86) && defined(X64)
+            else if (in_fcache_enter_unchecked(dcontext, pc) &&
+                     get_syscall_method() == SYSCALL_METHOD_SYSCALL &&
+                     os_syscall_may_block(dcontext)) {
+                /* The window between the last check of signals_pending (in
+                 * fcache_enter, which dispatch sets up for a syscall that is not
+                 * ignorable) and the syscall instruction: the signal was not noticed
+                 * and the syscall would sleep with it pending.  Natively the kernel
+                 * would have ended the syscall with EINTR, for it checks for a pending
+                 * signal before it sleeps.  We do that for it: the thread goes on
+                 * from after the syscall instruction with the app's registers (as
+                 * fcache_enter would have restored them) and -EINTR, as if the kernel
+                 * had interrupted the syscall (and restarts it per SA_RESTART below).
+                 * Natively the kernel returns -ERESTARTSYS and the like for some of
+                 * these; the post-syscall path of DR deals with the EINTR it sees.
+                 */
+                sig_full_cxt_t sc_full;
+                priv_mcontext_t *mc = get_mcontext(dcontext);
+                LOG(THREAD, LOG_ASYNCH, 2,
+                    "Signal %d before syscall %d entered (pc " PFX "): ending it\n", sig,
+                    dcontext->sys_num, pc);
+                sig_full_initialize(&sc_full, ucxt);
+                mcontext_to_sigcontext(&sc_full, mc, DR_MC_ALL);
+                orig_retval_reg = mc->xax;
+                pc = (byte *)after_do_syscall_addr(dcontext);
+                sc->SC_XIP = (reg_t)pc;
+                sc->SC_RETURN_REG = -EINTR;
+                /* What the syscall instruction does. */
+                sc->SC_XCX = (reg_t)pc;
+                sc->SC_R11 = mc->xflags;
+                at_auto_restart_syscall = true;
+                ostd->syscall_eintr_by_us = true;
+                os_syscall_not_entered(dcontext);
+            }
+#endif
         }
         /* This could come from another thread's SYS_kill (via our gen do_syscall) */
         DOLOG(1, LOG_ASYNCH, {
@@ -7955,6 +7990,63 @@ carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
     sc->SC_RETURN_REG = from_sc->SC_RETURN_REG;
     to->use_sigcontext = true;
 }
+
+#if defined(LINUX) && defined(X86) && defined(X64)
+/* From handle_system_call(), for a syscall about to be entered (pre_system_call() is
+ * done) while a signal of the app's is pending: if the syscall can wait indefinitely
+ * (os_syscall_may_block()) it must not be entered, as it would sleep with the signal
+ * undelivered.  Natively the kernel ends it with EINTR before it sleeps.  Sets the
+ * state as if the syscall had run and returned -EINTR, as record_pending_signal() does
+ * for a signal in the window after fcache_enter's check, and returns true: the caller
+ * runs the post-syscall handling and delivers the signal, which restarts the syscall
+ * if its handler has SA_RESTART (or os_restart_interrupted_syscall() runs it again if
+ * no handler is to be run).
+ */
+bool
+signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    int sig;
+    sigpending_t *pend = NULL;
+    if (get_syscall_method() != SYSCALL_METHOD_SYSCALL || dcontext->sys_was_int ||
+        !os_syscall_may_block(dcontext))
+        return false;
+    for (sig = 1; sig <= MAX_SIGNUM && pend == NULL; sig++) {
+        if (info->sigpending[sig] != NULL &&
+            (info->sigpending[sig]->unblocked_at_receipt ||
+             !kernel_sigismember(&info->app_sigblocked, sig)))
+            pend = info->sigpending[sig];
+    }
+    if (pend == NULL)
+        return false;
+    sig--;
+    LOG(THREAD, LOG_ASYNCH, 2, "Signal %d pending before syscall %d: ending it\n", sig,
+        dcontext->sys_num);
+    reg_t orig_retval_reg = mc->xax;
+    int syslen = syscall_instr_length(dr_get_isa_mode(dcontext));
+    app_pc after = dcontext->asynch_target;
+    /* What the syscall instruction and the kernel leave. */
+    mc->xcx = (reg_t)after;
+    mc->r11 = mc->xflags;
+    mc->xax = (reg_t)-EINTR;
+    os_syscall_not_entered(dcontext);
+    ostd->syscall_eintr_by_us = true;
+    /* The handler's frame: with SA_RESTART, back at the syscall (the frame's registers
+     * are the mcontext's, adjust_syscall_for_restart()'s are the kernel's). */
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    if ((act == NULL || TESTANY(SA_RESTART, act->flags)) && DYNAMO_OPTION(restart_syscalls)) {
+        kernel_ucontext_t *uc = get_ucontext_from_rt_frame(&pend->rt_frame);
+        sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
+        mcontext_to_ucontext(uc, mc);
+        sc->SC_XAX = orig_retval_reg;
+        sc->SC_XIP = (ptr_uint_t)(after - syslen);
+        pend->use_sigcontext = true;
+    }
+    return true;
+}
+#endif
 
 /* A signal that arrives while receive_pending_signal() works on the pending list
  * cannot be recorded there, and record_pending_signal() drops it (i#194): natively it
