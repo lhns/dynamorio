@@ -9983,11 +9983,16 @@ vm_area_flush_fragments(dcontext_t *dcontext, fragment_t *was_I_flushed)
                 LOG(THREAD, LOG_FRAGMENT | LOG_VMAREAS, 5,
                     "\tremoving " PFX "%s F%d(" PFX ")\n", entry,
                     FRAG_MULTI(entry) ? " multi" : "", FRAG_ID(entry), FRAG_PC(entry));
-                if (FRAG_FRAG(entry) == was_I_flushed) {
+                if (FRAG_FRAG(entry) == was_I_flushed)
                     not_flushed = false;
-                    if (was_I_flushed == dcontext->last_fragment)
-                        last_exit_deleted(dcontext);
-                }
+                /* Not only was_I_flushed: with a NULL one this can free the fragment
+                 * last_fragment points at, e.g. a trace builder's temp-private block
+                 * flushed by another thread, and later readers of last_fragment would
+                 * use the freed fragment.  As check_shared_pending() does for shared
+                 * ones (case 7453).
+                 */
+                if (FRAG_FRAG(entry) == dcontext->last_fragment)
+                    last_exit_deleted(dcontext);
                 ASSERT(TESTANY(FRAG_WAS_DELETED, FRAG_FRAG(entry)->flags));
                 ASSERT(FRAG_ALSO_DEL_OK(entry) == NULL);
                 fragment_delete(dcontext, FRAG_FRAG(entry),
