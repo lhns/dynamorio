@@ -2019,10 +2019,9 @@ mark_thread_execve(thread_record_t *tr, bool execve)
     d_r_mutex_lock(&shared_cache_flush_lock);
     tr->execve = execve;
     if (execve) {
-        /* since we free on a second vfork we should never accumulate
-         * more than one
+        /* Several can be in execve at once: vforks from several threads, and a child
+         * still watched is kept past the next vfork (cleanup_after_vfork_execve()).
          */
-        ASSERT(num_execve_threads == 0);
         num_execve_threads++;
     } else {
         ASSERT(num_execve_threads > 0);
