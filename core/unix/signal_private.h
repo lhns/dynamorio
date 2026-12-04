@@ -442,9 +442,10 @@ typedef struct _thread_sig_info_t {
      */
     bool fully_initialized;
 
-    /* The real mask before a thread-creating clone blocked signals for the child. */
+    /* A thread-creating clone has blocked signals for the child
+     * (signal_clone_block()): the kernel's mask stays so until signal_clone_unblock().
+     */
     bool clone_mask_saved;
-    kernel_sigset_t clone_saved_mask;
 
     /* DR and clients use itimers, so we need to emulate the app's itimer
      * usage.  This info is shared across CLONE_THREAD threads only for
@@ -473,6 +474,11 @@ typedef struct _thread_sig_info_t {
     int num_pending;
     /* are the pending still on one special heap unit? */
     bool multiple_pending_units;
+    /* Set by another thread's close of a signalfd of ours (sigfd_pipe_free()): what the
+     * kernel holds for the app changed, to be applied by this thread, at its next entry
+     * to the cache (signal_check_receive_unblocked()).
+     */
+    volatile bool kernel_mask_stale;
     /* "lock" to prevent interrupting signal from messing up sigpending array */
     bool accessing_sigpending;
     bool nested_pending_ok;
@@ -494,14 +500,14 @@ typedef struct _thread_sig_info_t {
      */
     kernel_sigset_t app_sigblocked;
     /* Set when app_sigblocked came from the parent at clone, as natively: the first
-     * swap to DR must not take it from the kernel, which lacks what we do not block
-     * there for the app.
+     * swap to DR must not take it from the kernel, which lacks what we cannot hold there
+     * for the app.
      */
     bool app_mask_inherited;
-    /* The signals the kernel ignores for the app that we block in the kernel too, as
-     * the app blocks them (kernel_ignored_blocks_sync()).
+    /* The signals the kernel holds for the app (kernel_hold_compute()) as of the last
+     * kernel_mask_apply() or kernel_mask_to_frame().
      */
-    kernel_sigset_t kernel_blocked_for_app;
+    kernel_sigset_t kernel_held;
     mutex_t sigblocked_lock;
     /* This is a not-guaranteed-accurate indicator of whether we're inside an
      * app signal handler.  We can't know for sure when a handler ends if the
@@ -648,6 +654,12 @@ set_handler_sigact(kernel_sigaction_t *act, int sig, handler_t handler);
 int
 sigprocmask_syscall(int how, kernel_sigset_t *set, kernel_sigset_t *oset,
                     size_t sigsetsize);
+
+/* Whether the kernel can hold sig for the app while the app blocks it (not a signal DR
+ * needs itself).
+ */
+bool
+kernel_may_hold_for_app(thread_sig_info_t *info, int sig);
 
 /***************************************************************************
  * OS-SPECIFIC ROUTINES (in signal_<os>.c)
