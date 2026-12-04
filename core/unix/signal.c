@@ -8159,13 +8159,15 @@ receive_pending_signal(dcontext_t *dcontext)
     /* barrier to prevent compiler from moving the below write above the loop */
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
-    receive_unblock(info);
-
     /* we only clear this on a call to us where we find NO pending signals */
     if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
         dcontext->signals_pending = 0;
     }
+    /* Last: a signal held back meanwhile arrives right here and sets signals_pending,
+     * which must not be cleared after it.
+     */
+    receive_unblock(info);
 }
 
 /* Returns false if should NOT issue syscall. */
