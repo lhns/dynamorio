@@ -1543,10 +1543,13 @@ os_end_process_first(dcontext_t *dcontext, int sig, int status)
     if (get_process_id() != pid_cached || process_end_tid == me)
         return;
     if (atomic_compare_exchange_int(&process_end_tid, 0, me)) {
+        print_file(STDERR, "@@TEX claim won tid=%d sig=%d status=%d\n", me, sig, status);
         process_end_signal = sig;
         process_end_status = status;
         return;
     }
+    print_file(STDERR, "@@TEX claim lost tid=%d sig=%d owner=%d\n", me, sig,
+               process_end_tid);
     LOG(THREAD, LOG_SYSCALLS, 1, "thread %d ends the process: waiting for it\n",
         process_end_tid);
     if (is_couldbelinking(dcontext))
@@ -4430,6 +4433,15 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
                         poll ? SUSPEND_VFORK_POLL_MS : SUSPEND_DEBUG_TIMEOUT_MS) ==
                 -ETIMEDOUT &&
             !poll) {
+            extern long tex_ns(void);
+            print_file(STDERR,
+                       "@@TEX suspend-stuck by=%d target=%d alive=%d count=%d terminate=%d "
+                       "terminated=%d vfork_wait=%d t=%ld\n",
+                       get_sys_thread_id(), (int)tr->id,
+                       (int)dynamorio_syscall(SYS_tgkill, 3, tr->pid, tr->id, 0),
+                       ostd->suspend_count, ostd->terminate,
+                       (int)ksynch_get_value(&ostd->terminated), ostd->vfork_wait,
+                       tex_ns());
             ASSERT_CURIOSITY(false && "failed to suspend thread in 5s");
         }
         if (ksynch_get_value(&ostd->suspended) == 0) {
@@ -4482,9 +4494,20 @@ os_thread_resume(thread_record_t *tr)
     return true;
 }
 
+/* diag-hang: CLOCK_MONOTONIC ns, for @@TEX prints. */
+long
+tex_ns(void)
+{
+    struct timespec t;
+    dynamorio_syscall(SYS_clock_gettime, 2, 1 /* CLOCK_MONOTONIC */, &t);
+    return (long)t.tv_sec * 1000000000L + t.tv_nsec;
+}
+
 bool
 os_thread_terminate(thread_record_t *tr)
 {
+    print_file(STDERR, "@@TEX terminate by=%d target=%d t=%ld\n", get_sys_thread_id(),
+               (int)tr->id, tex_ns());
     /* PR 297902: for NPTL sending SIGKILL will take down the whole group:
      * so instead we send SUSPEND_SIGNAL and have a flag set telling
      * target thread to execute SYS_exit
@@ -6638,6 +6661,7 @@ vfork_wait_end(dcontext_t *dcontext)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     if (ostd->vfork_wait != 0 &&
         !atomic_compare_exchange_int(&ostd->vfork_wait, VFORK_WAITING, 0)) {
+        print_file(STDERR, "@@TEX rawexit vfork_wait_end tid=%d\n", get_sys_thread_id());
         dynamorio_syscall(SYS_exit, 1, 0);
         ASSERT_NOT_REACHED();
     }

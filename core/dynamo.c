@@ -2157,6 +2157,11 @@ void
 add_thread(IF_WINDOWS_ELSE_NP(HANDLE hthread, process_id_t pid), thread_id_t tid,
            bool under_dynamo_control, dcontext_t *dcontext)
 {
+    IF_UNIX({
+        extern long tex_ns(void);
+        print_file(STDERR, "@@TEX add by=%d tid=%d t=%ld\n", get_sys_thread_id(),
+                   (int)tid, tex_ns());
+    })
     thread_record_t *tr;
     uint hindex;
 
@@ -2215,6 +2220,11 @@ add_thread(IF_WINDOWS_ELSE_NP(HANDLE hthread, process_id_t pid), thread_id_t tid
 bool
 remove_thread(IF_WINDOWS_(HANDLE hthread) thread_id_t tid)
 {
+    IF_UNIX({
+        extern long tex_ns(void);
+        print_file(STDERR, "@@TEX remove by=%d tid=%d t=%ld\n", get_sys_thread_id(),
+                   (int)tid, tex_ns());
+    })
     thread_record_t *tr = NULL, *prevtr;
     uint hindex = HASH_FUNC_BITS(tid, ALL_THREADS_HASH_BITS);
 

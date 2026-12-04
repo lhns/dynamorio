@@ -6129,6 +6129,8 @@ main_signal_handler_C(byte *xsp)
     }
 
     if (dcontext == NULL && os_is_abandoned_vfork_waiter()) {
+        print_file(STDERR, "@@TEX rawexit abandoned tid=%d sig=%d\n", get_sys_thread_id(),
+                   sig);
         /* Back from vfork after an exit abandoned it (os_thread_abandon_in_vfork()):
          * its process is ending, so the signal (its child's SIGCHLD, or the suspend
          * that found it in vfork) is dropped, as vfork_wait_end() would end it.
@@ -6147,6 +6149,7 @@ main_signal_handler_C(byte *xsp)
          * exit code needs.
          */
         os_end_process_if_claimed();
+        print_file(STDERR, "@@TEX rawexit squelch tid=%d\n", get_sys_thread_id());
         exit_thread_syscall(1);
     }
     /* XXX: ensure the path for recording a pending signal does not grab any DR locks
@@ -9308,6 +9311,7 @@ handle_suspend_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
         else
             app_xsp = (byte *)get_mcontext(dcontext)->xsp;
         LOG(THREAD, LOG_ASYNCH, 2, "handle_suspend_signal: exiting\n");
+        print_file(STDERR, "@@TEX terminated tid=%d\n", get_sys_thread_id());
         ASSERT(app_xsp != NULL);
         notify_and_jmp_without_stack(&ostd->terminated, (byte *)dynamorio_sys_exit,
                                      app_xsp);
