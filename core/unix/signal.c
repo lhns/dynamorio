@@ -552,16 +552,47 @@ set_ignore_signal_action(int sig)
     return (rc == 0);
 }
 
-/* True if the app ignores sig and the kernel can ignore it for us: natively an ignored
- * signal is dropped when sent, so it never interrupts a syscall, and it stays ignored
- * across execve, which resets a handler such as ours to SIG_DFL.  Not for the signals
- * DR needs itself: its own, the synchronous faults, and the alarms it multiplexes.
+/* SIGCHLD's flags that change what the kernel does with the app's children, whoever
+ * handles the signal: SA_NOCLDSTOP (no SIGCHLD for a stop or continue) and SA_NOCLDWAIT
+ * (children are reaped by the kernel).
+ */
+static uint
+app_sigchld_flags(thread_sig_info_t *info, int sig)
+{
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    if (sig != SIGCHLD || act == NULL)
+        return 0;
+    return act->flags & (SA_NOCLDSTOP | SA_NOCLDWAIT);
+}
+
+/* The app's ignore (app_ignore_in_kernel()) carried out by the kernel. */
+static bool
+set_app_ignore_action(thread_sig_info_t *info, int sig)
+{
+    kernel_sigaction_t act;
+    kernel_sigaction_t *app = info->sighand->action[sig];
+    memset(&act, 0, sizeof(act));
+    act.handler = app != NULL && app->handler == (handler_t)SIG_IGN ? (handler_t)SIG_IGN
+                                                                     : (handler_t)SIG_DFL;
+    act.flags = app_sigchld_flags(info, sig);
+    return sigaction_syscall(sig, &act, NULL) == 0;
+}
+
+/* True if the app ignores sig, with SIG_IGN or with SIG_DFL where the default is to
+ * ignore (SIGCHLD, SIGURG, SIGWINCH), and the kernel can ignore it for us: natively
+ * such a signal is dropped when sent, so it never interrupts a syscall, and SIG_IGN
+ * stays across execve, which resets a handler such as ours to SIG_DFL.  Not for the
+ * signals DR needs itself: its own, the synchronous faults, and the alarms it
+ * multiplexes.
  */
 static bool
 app_ignore_in_kernel(thread_sig_info_t *info, int sig)
 {
-    return info->sighand->we_intercept[sig] && info->sighand->action[sig] != NULL &&
-        info->sighand->action[sig]->handler == (handler_t)SIG_IGN &&
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    return info->sighand->we_intercept[sig] &&
+        ((act != NULL && act->handler == (handler_t)SIG_IGN) ||
+         ((act == NULL || act->handler == (handler_t)SIG_DFL) &&
+          default_action[sig] == DEFAULT_IGNORE)) &&
         sig != SUSPEND_SIGNAL && sig != NUDGESIG_SIGNUM && sig != SIGSEGV &&
         sig != SIGBUS && sig != SIGILL && sig != SIGFPE && sig != SIGTRAP &&
         !sig_is_alarm_signal(sig);
@@ -2048,9 +2079,11 @@ set_handler_and_record_app(dcontext_t *dcontext, thread_sig_info_t *info, int si
 
     /* Arm the signal, unless the kernel can ignore it for the app. */
     if (app_ignore_in_kernel(info, sig))
-        rc = set_ignore_signal_action(sig) ? 0 : -1;
-    else
+        rc = set_app_ignore_action(info, sig) ? 0 : -1;
+    else {
+        act->flags |= app_sigchld_flags(info, sig);
         rc = sigaction_syscall(sig, act, NULL);
+    }
     DODEBUG({
         /* i#4627: QEMU before 5.0 has a signal mapping bug where 33 and 64
          * fail.  Better to continue and hope 33 doesn't mess up pthreads.
@@ -2104,7 +2137,13 @@ intercept_signal_no_longer_ignore(dcontext_t *dcontext, thread_sig_info_t *info,
 {
     kernel_sigaction_t act;
     ASSERT(sig <= MAX_SIGNUM);
+    if (app_ignore_in_kernel(info, sig)) {
+        DEBUG_DECLARE(bool ok =) set_app_ignore_action(info, sig);
+        ASSERT(ok);
+        return;
+    }
     set_our_handler_sigact(&act, sig);
+    act.flags |= app_sigchld_flags(info, sig);
     DEBUG_DECLARE(int rc =) sigaction_syscall(sig, &act, NULL);
     ASSERT(rc == 0);
 }
@@ -2395,11 +2434,12 @@ handle_sigaction(dcontext_t *dcontext, int sig, const kernel_sigaction_t *act,
             kernel_ignored_blocks_sync(info);
             d_r_mutex_unlock(&info->sigblocked_lock);
             if (app_ignore_in_kernel(info, sig))
-                set_ignore_signal_action(sig);
+                set_app_ignore_action(info, sig);
             else if (info->sighand->action[sig] == NULL ||
                      info->sighand->action[sig]->handler != (handler_t)SIG_IGN) {
                 kernel_sigaction_t ours;
                 set_our_handler_sigact(&ours, sig);
+                ours.flags |= app_sigchld_flags(info, sig);
                 sigaction_syscall(sig, &ours, NULL);
             }
         }
