@@ -295,6 +295,20 @@ thread_sig_info_t *lab_info[256];
 int lab_tid[256];
 int lab_n;
 unsigned int lab_enter[65];
+/* LAB-ONLY counters by [thread slot][kind][signal]; kinds, in order: recv drop_nested drop_ign rec deliv
+ * reroute trans_requeue trans_drop ignored_dup. Not in thread_sig_info_t: a clone record embeds that struct. */
+unsigned int lab_cnt[256][9][65];
+static unsigned int lab_dummy;
+static unsigned int *
+lab_c(thread_sig_info_t *info, int kind, int sig)
+{
+    int n = lab_n < 256 ? lab_n : 256;
+    for (int i = 0; i < n; i++) {
+        if (lab_info[i] == info && sig > 0 && sig < 65)
+            return &lab_cnt[i][kind][sig];
+    }
+    return &lab_dummy;
+}
 
 
 /* in x86.asm */
@@ -721,9 +735,9 @@ kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
             info->sigpending[sig] = p->next;
             if (sig_is_real_time(sig) || (first && !kernel_has)) {
                 kernel_requeue(sig, &p->rt_frame.info);
-                info->lab_trans_requeue[sig]++;
+                (*lab_c(info, 6, sig))++; /* LAB-ONLY trans_requeue */
             } else
-                info->lab_trans_drop[sig]++;
+                (*lab_c(info, 7, sig))++; /* LAB-ONLY trans_drop */
             first = false;
             special_heap_free(info->sigheap, p);
             info->num_pending--;
@@ -5505,11 +5519,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
         STATS_INC(num_signals_dropped);
         SYSLOG_INTERNAL_WARNING_ONCE("dropping nested/exit-time signal");
-        info->lab_drop_nested[sig]++;
+        (*lab_c(info, 1, sig))++; /* LAB-ONLY drop_nested */
         return;
     }
     ostd->processing_signal++; /* no need for atomicity: thread-private */
-    info->lab_recv[sig]++;
+    (*lab_c(info, 0, sig))++; /* LAB-ONLY recv */
 
     /* First, check whether blocked, before we restore for sigsuspend (i#1340). */
     if (kernel_sigismember(&info->app_sigblocked, sig))
@@ -5527,7 +5541,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         LOG(THREAD, LOG_ASYNCH, 3,
             "record_pending_signal (%d at pc " PFX "): action is SIG_IGN!\n", sig, pc);
         ostd->processing_signal--;
-        info->lab_drop_ign[sig]++;
+        (*lab_c(info, 2, sig))++; /* LAB-ONLY drop_ign */
         return;
     } else if (blocked) {
         /* Signal is blocked by app, so just record it, don't receive now. */
@@ -5958,7 +5972,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 
             pend->next = info->sigpending[sig];
             info->sigpending[sig] = pend;
-            info->lab_rec[sig]++;
+            (*lab_c(info, 3, sig))++; /* LAB-ONLY rec */
             pend->unblocked_at_receipt = !blocked && !reroute;
 
             /* XXX: note that for asynchronous signals we don't need to
@@ -6010,7 +6024,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              */
             LOG(THREAD, LOG_ASYNCH, 3,
                 "\tnon-rt signal already in queue, ignoring this one!\n");
-            info->lab_ignored_dup[sig]++;
+            (*lab_c(info, 8, sig))++; /* LAB-ONLY ignored_dup */
         }
 
         if (!blocked && dcontext->signals_pending == 0)
@@ -8360,7 +8374,7 @@ receive_pending_signal(dcontext_t *dcontext)
                         info->sigpending[sig] = temp->next;
                         special_heap_free(info->sigheap, temp);
                         info->num_pending--;
-                        info->lab_reroute[sig]++;
+                        (*lab_c(info, 5, sig))++; /* LAB-ONLY reroute */
                         continue;
                     }
                     LOG(THREAD, LOG_ASYNCH, 3, "\tsignal %d is blocked!\n", sig);
@@ -8374,7 +8388,7 @@ receive_pending_signal(dcontext_t *dcontext)
                  */
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
-                info->lab_deliv[sig]++;
+                (*lab_c(info, 4, sig))++; /* LAB-ONLY deliv */
                 temp = info->sigpending[sig];
                 info->sigpending[sig] = temp->next;
                 special_heap_free(info->sigheap, temp);
