@@ -1572,6 +1572,12 @@ signal_diag_vfork_returned(dcontext_t *dcontext, ptr_int_t child)
             pend++;
             if (p->use_sigcontext)
                 pend_sc++;
+            print_file(STDERR,
+                       "@@Q tid %d sig %d use_sc %d unblocked_at_receipt %d app_blocked %d"
+                       " signals_pending %d\n",
+                       d_r_get_thread_id(), sig, p->use_sigcontext, p->unblocked_at_receipt,
+                       kernel_sigismember(&info->app_sigblocked, sig),
+                       dcontext->signals_pending);
         }
     }
     info->diag_ret[0] = (reg_t)mc->pc;
