@@ -1532,9 +1532,10 @@ static int process_end_signal;
 
 /* Natively the first exit_group or fatal signal ends every other thread at once, but
  * our exit takes a while and other threads run on until its synch reaches them.  Only
- * the first thread to end the process may; any other waits here, at a safe spot, for
- * the first one's synch to end it.  Called before any lock.  Only for our own thread
- * group: a vfork child sharing our memory (its pid is not pid_cached) is left as it was.
+ * the first thread to end the process (dr_exit_process() included) may; any other
+ * waits here, at a safe spot, for the first one's synch to end it.  Called before any
+ * lock.  Only for our own thread group: a vfork child sharing our memory (its pid is
+ * not pid_cached) is left as it was.
  */
 void
 os_end_process_first(dcontext_t *dcontext, int sig, int status)

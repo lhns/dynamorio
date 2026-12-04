@@ -359,8 +359,6 @@ d_r_signal_exit(void);
 void
 signal_fast_exit(void);
 void
-os_end_process_first(dcontext_t *dcontext, int sig, int status);
-void
 os_end_process_if_claimed(void);
 void
 signal_end_group(int sig, int status);

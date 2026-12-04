@@ -586,6 +586,8 @@ reg_t
 get_clone_record_app_xsp(void *record);
 byte *
 get_clone_record_dstack(void *record);
+void
+os_end_process_first(dcontext_t *dcontext, int sig, int status);
 #ifdef LINUX
 volatile int *
 get_clone_record_vfork_counted(void *record);
