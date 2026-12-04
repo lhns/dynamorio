@@ -385,6 +385,17 @@ dump_unmasked(dcontext_t *dcontext, const char *where)
 static bool
 is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 
+/* Lab only: the app's view of 48 and 40 in this thread. */
+static void
+labm(thread_sig_info_t *info, const char *where)
+{
+    print_file(STDERR, "LABM tid=%d %s blk48=%d blk40=%d unm48=%d unm40=%d\n",
+               get_sys_thread_id(), where, kernel_sigismember(&info->app_sigblocked, 48),
+               kernel_sigismember(&info->app_sigblocked, 40),
+               info->sighand == NULL ? -9 : info->sighand->threads_unmasked[48],
+               info->sighand == NULL ? -9 : info->sighand->threads_unmasked[40]);
+}
+
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
 {
@@ -1503,6 +1514,7 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
         sigprocmask_syscall(SIG_SETMASK, &record->start_mask, NULL,
                             sizeof(record->start_mask));
     }
+    labm(info, "inherit");
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
 }
 
@@ -2733,6 +2745,7 @@ set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
     }
 #endif
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
+    labm(info, absolute ? "set_blocked_abs" : "set_blocked");
     d_r_mutex_unlock(&info->sigblocked_lock);
 }
 
@@ -2791,6 +2804,7 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
         unblock_all_signals(&info->app_sigblocked);
         kernel_sigemptyset(&info->kernel_blocked_for_app);
         kernel_ignored_blocks_sync(info);
+        labm(info, "swap_to_dr");
         d_r_mutex_unlock(&info->sigblocked_lock);
         for (int i = 1; i <= MAX_SIGNUM; i++) {
             if (!EMULATE_SIGMASK(info, i))
@@ -2956,6 +2970,7 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
          * get w/o dynamo?  This goes away if we deliver signals
          * prior to letting app do a syscall.
          */
+        labm(info, "sigprocmask");
         kernel_ignored_blocks_sync(info);
         check_signals_pending(dcontext, info);
     }
@@ -5325,6 +5340,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             reroute = true;
         }
     }
+    if (sig == 48 || sig == 40) {
+        print_file(STDERR,
+                   "LABR tid=%d sig=%d code=%d val=%d appblk=%d unm=%d blocked=%d "
+                   "reroute=%d handled=%d stopped=%d\n",
+                   get_sys_thread_id(), sig, frame->info.si_code,
+                   frame->info.si_value.sival_int,
+                   kernel_sigismember(&info->app_sigblocked, sig),
+                   info->sighand->threads_unmasked[sig], blocked, reroute, handled,
+                   dcontext->currently_stopped);
+    }
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
         /* No reroute needed so no action needed. */
@@ -7506,6 +7531,7 @@ terminate_via_kill(dcontext_t *dcontext)
      * from fragile locations.
      */
     memset(&info->app_sigblocked, 0, sizeof(info->app_sigblocked));
+    labm(info, "terminate_via_kill");
 
     /* PR 541760: there can be multiple thread groups, as with vfork, and the signal
      * ends only ours.  A process exit would also wait for a vfork parent, which the
@@ -7699,6 +7725,30 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
     byte *pc = (byte *)sc->SC_XIP;
 
     LOG(THREAD, LOG_ASYNCH, 3, "execute_default_action for signal %d\n", sig);
+    if (sig == SUSPEND_SIGNAL) {
+        print_file(STDERR,
+                   "LABD tid=%d sig=%d code=%d errno=%d val=%d appblk=%d dispatch=%d "
+                   "forged=%d pc=%p whereami=%d unmasked=%d\n",
+                   get_sys_thread_id(), sig, frame->info.si_code, frame->info.si_errno,
+                   frame->info.si_value.sival_int,
+                   kernel_sigismember(&info->app_sigblocked, sig), from_dispatch, forged,
+                   pc, dcontext->whereami, info->sighand->threads_unmasked[sig]);
+        byte *lsp;
+        GET_STACK_PTR(lsp);
+        ptr_uint_t *lw = (ptr_uint_t *)lsp;
+        byte *drb = get_dynamorio_dll_start();
+        int lk = 0;
+        for (int li = 0; li < 2048 && lk < 24; li++) {
+            ptr_uint_t v;
+            if (!d_r_safe_read(&lw[li], sizeof(v), &v))
+                break;
+            if ((byte *)v >= drb && (byte *)v < get_dynamorio_dll_end()) {
+                print_file(STDERR, "LABS %p\n",
+                           (void *)(v - (ptr_uint_t)drb + 0x71000000));
+                lk++;
+            }
+        }
+    }
 
     /* should only come here for signals we catch, or signal with ONESHOT
      * that didn't sigreturn
@@ -7982,6 +8032,8 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
             LOG(THREAD, LOG_ASYNCH, 2,
                 "rerouting signal %d to thread " TIDFMT " where it is unblocked\n", sig,
                 trecs[i]->id);
+            print_file(STDERR, "LABT tid=%d sig=%d to=%d val=%d\n", get_sys_thread_id(),
+                       sig, (int)trecs[i]->id, siginfo->si_value.sival_int);
             /* It is simpler to send a new signal to the target thread, rather than
              * trying to copy this same signal frame over there.
              */
