@@ -979,8 +979,11 @@ typedef struct ibl_code_t {
  */
 typedef struct _generated_code_t {
     byte *fcache_enter;
-    /* The first pc past fcache_enter's pending-signal check (x86 Linux): from here the
-     * thread restores the app's registers from its dcontext and jumps to its target. */
+    /* fcache_enter's pending-signal check (x86 Linux) is cmp, jle no_signals, a return to
+     * the caller, then no_signals: a signal recorded when the pc is at the jle or from
+     * no_signals on (the restore of the app's registers and the jump to the target) is
+     * not seen by the check. */
+    byte *fcache_enter_jle;
     byte *fcache_enter_checked;
     byte *fcache_return;
     byte *fcache_return_end;
