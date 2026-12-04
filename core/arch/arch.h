@@ -979,6 +979,9 @@ typedef struct ibl_code_t {
  */
 typedef struct _generated_code_t {
     byte *fcache_enter;
+    /* The first pc past fcache_enter's pending-signal check (x86 Linux): from here the
+     * thread restores the app's registers from its dcontext and jumps to its target. */
+    byte *fcache_enter_checked;
     byte *fcache_return;
     byte *fcache_return_end;
 #ifdef WINDOWS_PC_SAMPLE

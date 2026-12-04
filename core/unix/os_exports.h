@@ -526,6 +526,12 @@ os_syscall_eintr_pre_post(dcontext_t *dcontext);
 bool
 os_restart_interrupted_syscall(dcontext_t *dcontext);
 bool
+os_syscall_may_block(dcontext_t *dcontext);
+bool
+signal_interrupt_syscall_before_entry(dcontext_t *dcontext);
+void
+os_syscall_not_entered(dcontext_t *dcontext);
+bool
 is_signal_restorer_code(byte *pc, size_t *len);
 bool
 is_currently_on_sigaltstack(dcontext_t *dcontext);
