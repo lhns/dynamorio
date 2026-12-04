@@ -8032,6 +8032,25 @@ overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
     kernel_sigaddset(&info->overflow_blocked, sig);
 }
 
+/* At each cache entry: receive_pending_signal() must have undone receive_block() on
+ * every way out that leaves the thread running; otherwise the thread would keep the
+ * asynchronous signals blocked for good.
+ */
+void
+signal_check_receive_unblocked(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info == NULL)
+        return;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&info->receive_blocked, sig)) {
+            ASSERT(false && "left receive_pending_signal() with signals blocked");
+            receive_unblock(info);
+            return;
+        }
+    }
+}
+
 void
 receive_pending_signal(dcontext_t *dcontext)
 {
