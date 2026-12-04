@@ -7205,6 +7205,18 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
                        labn_dc == NULL ? -1 : is_thread_signal_info_initialized(labn_dc),
                        atomic_read_bool(&multiple_handlers_present),
                        (unsigned long long)luc->uc_sigmask.sig[0]);
+            /* Return addresses into DR on the faulting stack, for addr2line. */
+            ptr_uint_t *lw = (ptr_uint_t *)lsc->SC_XSP;
+            int lk = 0;
+            for (int li = 0; li < 1024 && lk < 24; li++) {
+                ptr_uint_t v;
+                if (!d_r_safe_read(&lw[li], sizeof(v), &v))
+                    break;
+                if ((byte *)v >= drb && (byte *)v < get_dynamorio_dll_end()) {
+                    print_file(STDERR, "LABS %p\n", (void *)(v - (ptr_uint_t)drb + 0x71000000));
+                    lk++;
+                }
+            }
         }
         report_unhandleable_signal_and_exit(sig, "default action in native thread");
         ASSERT_NOT_REACHED();
