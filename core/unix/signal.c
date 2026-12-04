@@ -6549,6 +6549,22 @@ main_signal_handler_C(byte *xsp)
                 break;
             }
         }
+        if (sig == SIGSEGV) {
+            print_file(STDERR,
+                       "LABJ SEGV to app: tid %d pc " PFX " target " PFX " write %d "
+                       "si_code %d si_addr " PFX " in_fcache %d exec_writable %d "
+                       "exited %d threads %d
+",
+                       get_sys_thread_id(), pc, target, is_write, siginfo->si_code,
+                       siginfo->si_addr,
+                       safe_is_in_fcache(dcontext, pc, (byte *)sc->SC_XSP),
+                       target == NULL ? -1 : was_executable_area_writable(target),
+                       dynamo_exited, d_r_get_num_threads());
+            if (siginfo->si_addr != NULL)
+                lab_prot_dump((byte *)siginfo->si_addr);
+            if (target != NULL && PAGE_START(target) != PAGE_START(siginfo->si_addr))
+                lab_prot_dump(target);
+        }
         /* pass it to the application (or client) */
         if (dcontext->currently_stopped) {
             execute_native_handler(dcontext, sig, frame, xsp);

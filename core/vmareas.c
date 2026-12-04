@@ -6088,6 +6088,7 @@ bool
 app_memory_allocation(dcontext_t *dcontext, app_pc base, size_t size, uint prot,
                       bool image _IF_DEBUG(const char *comment))
 {
+    lab_prot_note('A', base, size);
     /* First handle overlap with existing areas.  Callers try to additionally do this
      * pre-syscall to catch cases we want to block, but we can't do everything there
      * b/c we don't know all "image" cases.
@@ -6217,6 +6218,7 @@ void
 app_memory_deallocation(dcontext_t *dcontext, app_pc base, size_t size,
                         bool own_initexit_lock, bool image)
 {
+    lab_prot_note('D', base, size);
     ASSERT(!dynamo_vm_area_overlap(base, base + size));
     /* we check for overlap regardless of memory protections, to allow flexible
      * policies that are independent of rwx bits -- if any overlap we remove,

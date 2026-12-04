@@ -733,4 +733,9 @@ rseq_insert_start_label(dcontext_t *dcontext, app_pc tag, instrlist_t *ilist);
 
 #endif
 
+void
+lab_prot_note(int kind, byte *s, size_t n);
+void
+lab_prot_dump(byte *addr);
+
 #endif /* _OS_EXPORTS_H_ */

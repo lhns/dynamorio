@@ -5780,6 +5780,47 @@ set_protection(byte *pc, size_t length, uint prot /*MEMPROT_*/)
 }
 
 /* change protections on memory region starting at pc of length length */
+/* LAB ONLY: a ring of protection changes and app (de)allocations, dumped for a page
+ * whose SIGSEGV is passed to the app.
+ */
+typedef struct {
+    int seq, tid, kind;
+    byte *s;
+    size_t n;
+} lab_prot_t;
+#define LAB_PROT_N 16384
+static lab_prot_t lab_prot[LAB_PROT_N];
+static volatile int lab_prot_idx;
+void
+lab_prot_note(int kind, byte *s, size_t n)
+{
+    int i = atomic_add_exchange_int(&lab_prot_idx, 1);
+    lab_prot_t *e = &lab_prot[i & (LAB_PROT_N - 1)];
+    e->seq = 0;
+    e->tid = get_sys_thread_id();
+    e->kind = kind;
+    e->s = s;
+    e->n = n;
+    e->seq = i;
+}
+void
+lab_prot_dump(byte *addr)
+{
+    byte *p = (byte *)ALIGN_BACKWARD(addr, PAGE_SIZE);
+    int end = lab_prot_idx, shown = 0;
+    uint prot = 0;
+    bool ok = get_memory_info_from_os(p, NULL, NULL, &prot);
+    print_file(STDERR, "LABJ page " PFX " os prot %d(%d) now seq %d\n", p, prot, ok, end);
+    for (int i = end; i > end - LAB_PROT_N && i > 0 && shown < 40; i--) {
+        lab_prot_t *e = &lab_prot[i & (LAB_PROT_N - 1)];
+        if (e->seq != i || e->s >= p + PAGE_SIZE || e->s + e->n <= p)
+            continue;
+        shown++;
+        print_file(STDERR, "LABJ  seq %d tid %d %c " PFX "-" PFX "\n", e->seq, e->tid,
+                   (char)e->kind, e->s, e->s + e->n);
+    }
+}
+
 bool
 change_protection(byte *pc, size_t length, bool writable)
 {
@@ -5814,6 +5855,7 @@ make_writable(byte *pc, size_t size)
 
     ASSERT(start_page == pc && ALIGN_FORWARD(size, PAGE_SIZE) == size);
     res = mprotect_syscall((void *)start_page, prot_size, prot);
+    lab_prot_note('W', start_page, prot_size);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_writable: pc " PFX " -> " PFX "-" PFX " %d\n",
         pc, start_page, start_page + prot_size, res);
     ASSERT(res == 0);
@@ -5852,6 +5894,7 @@ change_protection_known(byte *pc, size_t size, bool writable, uint rx_memprot)
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
     res = mprotect_syscall((void *)pc, size, prot);
+    lab_prot_note(writable ? 'w' : 'u', pc, size);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "change_protection_known: " PFX "-" PFX " %d => %d\n",
         pc, pc + size, prot, res);
     ASSERT(res == 0);
@@ -5912,6 +5955,7 @@ make_unwritable(byte *pc, size_t size)
     STATS_INC(protection_change_calls);
     STATS_ADD(protection_change_pages, size / PAGE_SIZE);
     DEBUG_DECLARE(long res =) mprotect_syscall((void *)start_page, prot_size, prot);
+    lab_prot_note('U', start_page, prot_size);
     LOG(THREAD_GET, LOG_VMAREAS, 3, "make_unwritable: pc " PFX " -> " PFX "-" PFX "\n",
         pc, start_page, start_page + prot_size);
     ASSERT(res == 0);
