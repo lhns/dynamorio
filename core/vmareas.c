@@ -9798,7 +9798,7 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
                     print_file(STDERR,
                                "VMPSTALE entry " PFX " owner %d aseq %d tag " PFX
                                " pc " PFX "; walker tid %d data %s region " PFX "-" PFX
-                               "; owner where 0x%x blk %d of %d trace_tag " PFX " head " PFX
+                               "; owner where 0x%x blk %d of %d trace_tag " PFX " head " PFX " emit_stage %d nl_since_emit %d"
                                "\n",
                                entry, (int)ow, (int)((multi_entry_t *)entry)->vmp_aseq,
                                FRAG_FRAG(entry), FRAG_PC(entry), d_r_get_thread_id(),
@@ -9806,7 +9806,9 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
                                where, blk,
                                odc == NULL ? -1 : (int)(ptr_uint_t)vmp_md_get(odc, 2, 0),
                                odc == NULL ? NULL : vmp_md_get(odc, 0, 0),
-                               odc == NULL ? NULL : vmp_md_get(odc, 1, 0));
+                               odc == NULL ? NULL : vmp_md_get(odc, 1, 0),
+                               (int)vmp_emit_stage[ow & 0xffff],
+                               (int)(vmp_nl[ow & 0xffff] - vmp_emit_nl[ow & 0xffff]));
                     if (odc != NULL) {
                         extern volatile uint vmp_flush_no, vmp_flush_stage, vmp_cbl_at[],
                             vmp_sq_no[], vmp_sq_bits[], vmp_sq_len[];
@@ -9825,6 +9827,30 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
                                    (int)vmp_sq_bits[t], (int)vmp_sq_len[t], vmp_sq_head[t],
                                    (int)(vmp_cbl_at[t] >> 8), (int)(vmp_cbl_at[t] & 0xff));
                     }
+                }
+                if (FRAG_MULTI_INIT(entry) && DYNAMO_OPTION(lab_poison) == 1) {
+                    /* LAB ONLY: every thread's trace state at this fallback free */
+                    extern void *vmp_md_get(dcontext_t * dc, int k, uint i);
+                    thread_record_t **vth;
+                    int vn, q;
+                    get_list_of_threads(&vth, &vn);
+                    for (q = 0; q < vn; q++) {
+                        dcontext_t *vdc = vth[q]->dcontext;
+                        uint vt = (uint)vdc->owning_thread & 0xffff;
+                        print_file(STDERR,
+                                   "VMPMD tid %d trace_tag " PFX " head " PFX " len %d blks %d"
+                                   " holds %d emit_stage %d nl_since_emit %d cbl %d%s",
+                                   (int)vdc->owning_thread, vmp_md_get(vdc, 0, 0),
+                                   vmp_md_get(vdc, 1, 0),
+                                   (int)vmp_list_len(vmp_md_get(vdc, 1, 0)),
+                                   (int)(ptr_uint_t)vmp_md_get(vdc, 2, 0),
+                                   (int)trace_lists_hold(vdc, entry),
+                                   (int)vmp_emit_stage[vt],
+                                   (int)(vmp_nl[vt] - vmp_emit_nl[vt]),
+                                   (int)is_couldbelinking(vdc), "\n");
+                    }
+                    global_heap_free(vth, vn * sizeof(thread_record_t *)
+                                         HEAPACCT(ACCT_THREAD_MGT));
                 }
                 if (FRAG_MULTI_INIT(entry)) {
                     ASSERT(false && "stale multi-init entry on frags list");
