@@ -5803,6 +5803,10 @@ lab_prot_note_res(int kind, byte *s, size_t n, int res)
     e->n = n;
     e->res = res;
     e->seq = i;
+    if (res != 0) {
+        print_file(STDERR, "LABJ mprotect %c " PFX "-" PFX " failed %d in tid %d\n",
+                   (char)kind, s, s + n, res, e->tid);
+    }
 }
 void
 lab_prot_note(int kind, byte *s, size_t n)
