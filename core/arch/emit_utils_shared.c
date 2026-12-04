@@ -2157,6 +2157,28 @@ emit_fcache_enter_common(dcontext_t *dcontext, generated_code_t *code, byte *pc,
     append_fcache_enter_prologue(dcontext, &ilist, absolute);
     append_setup_fcache_target(dcontext, &ilist, absolute, shared);
     append_call_exit_dr_hook(dcontext, &ilist, absolute, shared);
+#if defined(X86) && defined(X64) && defined(UNIX)
+    /* LAB ONLY: widen the window after the signals check for an app syscall, to
+     * about 10-40 us.  rcx is restored from the dcontext below.
+     */
+    {
+        instr_t *skip = INSTR_CREATE_label(dcontext);
+        instr_t *loop = INSTR_CREATE_label(dcontext);
+        APP(&ilist,
+            XINST_CREATE_cmp(dcontext,
+                             OPND_DC_FIELD(absolute, dcontext, OPSZ_1, AT_SYSCALL_OFFSET),
+                             OPND_CREATE_INT8(0)));
+        APP(&ilist, INSTR_CREATE_jcc(dcontext, OP_je, opnd_create_instr(skip)));
+        APP(&ilist,
+            INSTR_CREATE_mov_imm(dcontext, opnd_create_reg(DR_REG_ECX),
+                                 OPND_CREATE_INT32(300)));
+        APP(&ilist, loop);
+        APP(&ilist, INSTR_CREATE_pause(dcontext));
+        APP(&ilist, INSTR_CREATE_dec(dcontext, opnd_create_reg(DR_REG_ECX)));
+        APP(&ilist, INSTR_CREATE_jcc(dcontext, OP_jnz, opnd_create_instr(loop)));
+        APP(&ilist, skip);
+    }
+#endif
 
 #ifdef WINDOWS
     /* i#249: isolate the PEB and TEB */

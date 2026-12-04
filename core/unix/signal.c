@@ -5499,8 +5499,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     int n = __sync_add_and_fetch(&lab_win, 1);
                     if ((n & (n - 1)) == 0) {
                         char b[80];
-                        int l = snprintf(b, sizeof(b), "@@ window %d sys %d sig %d
-", n,
+                        int l = snprintf(b, sizeof(b), "@@ window %d sys %d sig %d\n", n,
                                          dcontext->sys_num, sig);
                         dynamorio_syscall(SYS_write, 3, 2, b, l);
                     }
