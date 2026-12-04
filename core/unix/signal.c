@@ -7654,18 +7654,15 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                 /* i#552: cleanup and raise client exit event */
                 int instr_sz = 0;
                 thread_sig_info_t *info;
+                bool reraise;
+                /* PR 541760: with a vfork child sharing our memory there can be
+                 * another thread group, which the signal does not end.
+                 */
+                bool last_group = is_last_thread_group();
                 /* We enter from several different places, so rewind until
                  * top-level kstat.
                  */
                 KSTOP_REWIND_UNTIL(thread_measured);
-                /* No process exit, so no re-execution: see terminate_via_kill(). */
-                if (!is_last_thread_group())
-                    terminate_via_kill_from_anywhere(dcontext, sig);
-                /* We are on the sigstack now, so assign it to NULL to avoid being
-                 * freed during process exit cleanup
-                 */
-                info = (thread_sig_info_t *)dcontext->signal_field;
-                info->sigstack.ss_sp = NULL;
                 /* We try to raise the same signal in app's context so a correct
                  * coredump can be generated. However, the client might change
                  * the code in a way that the corresponding app code won't
@@ -7678,15 +7675,32 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                 ASSERT(sc_orig != NULL);
                 instr_sz = decode_sizeof(dcontext, (byte *)sc_orig->SC_XIP,
                                          NULL _IF_X86_64(NULL));
-                if (instr_sz != 0 &&
+                reraise = instr_sz != 0 &&
                     pc != NULL && /* avoid crash on xl8 failure (i#1699) */
                     instr_sz == decode_sizeof(dcontext, pc, NULL _IF_X86_64(NULL)) &&
-                    memcmp(pc, (byte *)sc_orig->SC_XIP, instr_sz) == 0) {
+                    memcmp(pc, (byte *)sc_orig->SC_XIP, instr_sz) == 0;
+                /* Off our sigstack, which terminate_via_kill() cannot free (i#1160). */
+                if (!reraise && !last_group)
+                    terminate_via_kill_from_anywhere(dcontext, sig);
+                /* We are on the sigstack now, so assign it to NULL to avoid being
+                 * freed during process exit cleanup
+                 */
+                info = (thread_sig_info_t *)dcontext->signal_field;
+                info->sigstack.ss_sp = NULL;
+                if (reraise) {
                     /* the app instr matches the cache instr; cleanup and raise the
                      * the signal in the app context
                      */
                     LOG(THREAD, LOG_ASYNCH, 1, "Raising signal by re-executing\n");
-                    dynamo_process_exit();
+                    /* Without a process exit, our group alone ends: its other threads
+                     * first, holding none of the locks the other group needs (as in
+                     * terminate_via_kill()), then the kernel on the re-raised signal,
+                     * the core dumped from the app's pc in this thread, as natively.
+                     */
+                    if (last_group)
+                        dynamo_process_exit();
+                    else
+                        exit_other_threads_in_group(false /*no valid mcontext*/);
                     /* Re-raise it with its siginfo rather than count on the instruction
                      * faulting again: what it faulted on can be mapped by now.  Blocked
                      * here, it stays pending until our sigreturn unblocks it, and is
