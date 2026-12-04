@@ -7102,6 +7102,7 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
     thread_sig_info_t *info;
     LOG(THREAD, LOG_ASYNCH, 2, "%s for signal %d in thread " TIDFMT "\n", __FUNCTION__,
         sig, get_sys_thread_id());
+    dcontext_t *labn_dc = dcontext;
     if (dcontext != NULL && is_thread_signal_info_initialized(dcontext) &&
         /* For the DR init thread, we don't place the app handlers into signal_info
          * until DR starts running code and is equipped to deliver a managed signal.
@@ -7184,6 +7185,27 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
         }
         if (default_action[sig] == DEFAULT_IGNORE)
             return;
+        {
+            kernel_ucontext_t *luc = get_ucontext_from_rt_frame(our_frame);
+            sigcontext_t *lsc = SIGCXT_FROM_UCXT(luc);
+            byte *lpc = (byte *)lsc->SC_XIP;
+            byte *drb = get_dynamorio_dll_start();
+            print_file(STDERR,
+                       "LABN tid=%d sig=%d code=%d addr=%p pc=%p droff=%p sp=%p "
+                       "dc=%p started=%d exited=%d detach=%d exiting=%d stopped=%d "
+                       "sinit=%d mh=%d mask=%llx\n",
+                       get_sys_thread_id(), sig, our_frame->info.si_code,
+                       our_frame->info.si_addr, lpc,
+                       (lpc >= drb && lpc < get_dynamorio_dll_end())
+                           ? (void *)(lpc - drb + 0x71000000)
+                           : NULL,
+                       (void *)lsc->SC_XSP, labn_dc, dynamo_started, dynamo_exited,
+                       doing_detach, labn_dc == NULL ? -1 : labn_dc->is_exiting,
+                       labn_dc == NULL ? -1 : labn_dc->currently_stopped,
+                       labn_dc == NULL ? -1 : is_thread_signal_info_initialized(labn_dc),
+                       atomic_read_bool(&multiple_handlers_present),
+                       (unsigned long long)luc->uc_sigmask.sig[0]);
+        }
         report_unhandleable_signal_and_exit(sig, "default action in native thread");
         ASSERT_NOT_REACHED();
         return;
