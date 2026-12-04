@@ -5608,6 +5608,24 @@ is_couldbelinking(dcontext_t *dcontext)
             pt != NULL /*PR 536058: no pt*/ && pt->could_be_linking);
 }
 
+/* LAB ONLY (lab-vmpoison2): flush synch state, indexed by tid & 0xffff.  vmp_flush_stage:
+ * 1 in loop 1, 2 loop 1 done, 16+i loop 2 at thread i, 3 loop 2 done, 0 flush ended.
+ */
+volatile uint vmp_flush_no, vmp_flush_stage, vmp_parked[0x10000], vmp_cbl_at[0x10000];
+volatile uint vmp_sq_no[0x10000], vmp_sq_bits[0x10000], vmp_sq_len[0x10000];
+void *volatile vmp_sq_head[0x10000];
+/* bits: 1 could_be_linking, 2 wait_for_unlink, 4 flush_waiting, 8 about_to_exit, 16 parked */
+uint
+vmp_thread_bits(dcontext_t *dc)
+{
+    per_thread_t *pt = (per_thread_t *)dc->fragment_field;
+    if (pt == NULL)
+        return 0x80;
+    return (pt->could_be_linking ? 1 : 0) | (pt->wait_for_unlink ? 2 : 0) |
+        (pt->flush_waiting ? 4 : 0) | (pt->about_to_exit ? 8 : 0) |
+        (vmp_parked[(uint)dc->owning_thread & 0xffff] ? 16 : 0);
+}
+
 static void
 wait_for_flusher_nolinking(dcontext_t *dcontext)
 {
@@ -5646,7 +5664,9 @@ wait_for_flusher_linking(dcontext_t *dcontext)
         d_r_mutex_unlock(&pt->linking_lock);
         signal_event(pt->waiting_for_unlink);
         STATS_INC(num_wait_flush);
+        vmp_parked[(uint)dcontext->owning_thread & 0xffff] = 1;
         wait_for_event(pt->finished_with_unlink, 0);
+        vmp_parked[(uint)dcontext->owning_thread & 0xffff] = 0;
         LOG(THREAD, LOG_DISPATCH | LOG_THREADS, 2,
             "Thread " TIDFMT " resuming after flush\n", dcontext->owning_thread);
         d_r_mutex_lock(&pt->linking_lock);
@@ -5869,6 +5889,8 @@ enter_couldbelinking(dcontext_t *dcontext, fragment_t *was_I_flushed,
     pt->soon_to_be_linking = false;
 
     pt->could_be_linking = true;
+    vmp_cbl_at[(uint)dcontext->owning_thread & 0xffff] =
+        (vmp_flush_no << 8) | (vmp_flush_stage & 0xff);
     not_flushed = check_flush_queue(dcontext, was_I_flushed);
     d_r_mutex_unlock(&pt->linking_lock);
 
@@ -5980,6 +6002,19 @@ increment_global_flushtime(void)
 /* Not persistent across code cache execution, so unprotected */
 DECLARE_NEVERPROT_VAR(static thread_record_t **flush_threads, NULL);
 DECLARE_NEVERPROT_VAR(static int flush_num_threads, 0);
+/* LAB ONLY: whether dc is in the current flush's thread snapshot */
+int
+vmp_in_flush_threads(dcontext_t *dc)
+{
+    int i;
+    if (flush_threads == NULL)
+        return -1;
+    for (i = 0; i < flush_num_threads; i++) {
+        if (flush_threads[i]->dcontext == dc)
+            return 1;
+    }
+    return 0;
+}
 DECLARE_NEVERPROT_VAR(static int pending_delete_threads, 0);
 DECLARE_NEVERPROT_VAR(static int shared_flushed, 0);
 DECLARE_NEVERPROT_VAR(static bool flush_synchall, false);
@@ -6236,6 +6271,22 @@ flush_fragments_thread_unlink(dcontext_t *dcontext, int thread_index,
 {
     per_thread_t *tgt_pt = (per_thread_t *)tgt_dcontext->fragment_field;
 
+    {
+        /* LAB ONLY: the squash check's view of this thread */
+        extern uint vmp_list_len(void *l);
+        uint t = (uint)tgt_dcontext->owning_thread & 0xffff;
+        void *tl = cur_trace_vmlist(tgt_dcontext);
+        vmp_sq_no[t] = vmp_flush_no;
+        vmp_sq_head[t] = tl;
+        vmp_sq_len[t] = vmp_list_len(tl);
+        vmp_sq_bits[t] = vmp_thread_bits(tgt_dcontext) |
+            (is_building_trace(tgt_dcontext) ? 0x100 : 0) |
+            (flush_size > 0 && tl != NULL &&
+                     vm_list_overlaps(tgt_dcontext, tl, flush_base, flush_base + flush_size)
+                 ? 0x200
+                 : 0);
+    }
+
     /* if a trace-in-progress crosses this region, must squash the trace
      * (all traces are essentially frozen now since threads stop in d_r_dispatch)
      */
@@ -6374,6 +6425,8 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
 
     ASSERT(flush_last_stage == 0);
     DODEBUG({ flush_last_stage = 1; });
+    vmp_flush_no++;
+    vmp_flush_stage = 1;
 
     /* XXX: we can optimize this even more to not grab thread_initexit_lock */
     if (RUNNING_WITHOUT_CODE_CACHE()) /* case 7966: nothing to flush, ever */
@@ -6428,9 +6481,11 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
         d_r_mutex_unlock(&tgt_pt->linking_lock);
     }
 
+    vmp_flush_stage = 2;
     for (i = 0; i < flush_num_threads; i++) {
         tgt_dcontext = flush_threads[i]->dcontext;
         tgt_pt = (per_thread_t *)tgt_dcontext->fragment_field;
+        vmp_flush_stage = 16 + i;
         LOG(THREAD, LOG_FRAGMENT, 2, "  considering thread #%d/%d = " TIDFMT "\n", i + 1,
             flush_num_threads, flush_threads[i]->id);
         ASSERT(is_thread_known(tgt_dcontext->owning_thread));
@@ -6516,6 +6571,7 @@ flush_fragments_synch_priv(dcontext_t *dcontext, app_pc base, size_t size,
             tgt_pt->wait_for_unlink = true; /* stop at cache exit */
         d_r_mutex_unlock(&tgt_pt->linking_lock);
     }
+    vmp_flush_stage = 3;
 }
 
 /* This routine begins a flush of the group of fragments in the memory
@@ -6853,6 +6909,7 @@ flush_fragments_end_synch(dcontext_t *dcontext, bool keep_initexit_lock)
     }
 
     /* thread init/exit can proceed now */
+    vmp_flush_stage = 0;
     flusher = NULL;
     global_heap_free(flush_threads,
                      flush_num_threads *

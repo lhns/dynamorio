@@ -8975,6 +8975,17 @@ vm_area_destroy_list(dcontext_t *dcontext, void *vmlist)
         vm_area_remove_fragment(dcontext, (fragment_t *)vmlist);
 }
 
+/* LAB ONLY */
+uint
+vmp_list_len(void *l)
+{
+    uint n = 0;
+    fragment_t *x;
+    for (x = (fragment_t *)l; x != NULL && n < 100000; x = FRAG_ALSO(x))
+        n++;
+    return n;
+}
+
 bool
 vm_list_contains(void *vmlist, void *entry)
 {
@@ -9765,6 +9776,24 @@ vm_area_unlink_fragments(dcontext_t *dcontext, app_pc start, app_pc end,
                                odc == NULL ? -1 : (int)(ptr_uint_t)vmp_md_get(odc, 2, 0),
                                odc == NULL ? NULL : vmp_md_get(odc, 0, 0),
                                odc == NULL ? NULL : vmp_md_get(odc, 1, 0));
+                    if (odc != NULL) {
+                        extern volatile uint vmp_flush_no, vmp_flush_stage, vmp_cbl_at[],
+                            vmp_sq_no[], vmp_sq_bits[], vmp_sq_len[];
+                        extern void *volatile vmp_sq_head[];
+                        extern uint vmp_thread_bits(dcontext_t * dc);
+                        extern int vmp_in_flush_threads(dcontext_t * dc);
+                        uint t = ow & 0xffff;
+                        print_file(STDERR,
+                                   "VMPSYNCH owner %d now bits 0x%x len %d in_flush %d;"
+                                   " flush %d stage %d; squash rec flush %d bits 0x%x len %d"
+                                   " head " PFX "; cbl_at flush %d stage %d\n",
+                                   (int)ow, vmp_thread_bits(odc),
+                                   (int)vmp_list_len(vmp_md_get(odc, 1, 0)),
+                                   vmp_in_flush_threads(odc), (int)vmp_flush_no,
+                                   (int)vmp_flush_stage, (int)vmp_sq_no[t],
+                                   (int)vmp_sq_bits[t], (int)vmp_sq_len[t], vmp_sq_head[t],
+                                   (int)(vmp_cbl_at[t] >> 8), (int)(vmp_cbl_at[t] & 0xff));
+                    }
                 }
                 if (FRAG_MULTI_INIT(entry)) {
                     ASSERT(false && "stale multi-init entry on frags list");
