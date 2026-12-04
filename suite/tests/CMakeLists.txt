@@ -6273,6 +6273,9 @@ if (UNIX)
 
     tobuild(linux.sigmask linux/sigmask.c)
     link_with_pthread(linux.sigmask)
+
+    tobuild(linux.signal_reroute_once linux/signal_reroute_once.c)
+    link_with_pthread(linux.signal_reroute_once)
     # Sanity check that this option works.
     torunonly(linux.sigmask-noalarm linux.sigmask linux/sigmask.c
       "-no_reroute_alarm_signals" "")
