@@ -2529,6 +2529,14 @@ dr_exit_process(int exit_code)
         dr_api_exit = true;
         SELF_PROTECT_DATASEC(DATASEC_RARELY_PROT); /* to keep properly nested */
     }
+    /* The exit takes thread_initexit_lock, which a flush holds while it waits for
+     * every couldbelinking thread to unlink: a client event called from d_r_dispatch
+     * (a signal there, for one) is couldbelinking, and would wait for the flush
+     * that waits for it.  Before the claim, as exit_group's is made before dispatch
+     * goes couldbelinking: a lost claim waits for the winner's synch.
+     */
+    if (dcontext != NULL && is_couldbelinking(dcontext))
+        enter_nolinking(dcontext, NULL, false);
 #ifdef UNIX
     if (dcontext != NULL) {
         /* One thread decides how the process ends.  If an exit_group or fatal signal
@@ -2542,13 +2550,6 @@ dr_exit_process(int exit_code)
             os_end_process_first(dcontext, 0, exit_code);
     }
 #endif
-    /* The exit takes thread_initexit_lock, which a flush holds while it waits for
-     * every couldbelinking thread to unlink: a client event called from d_r_dispatch
-     * (a signal there, for one) is couldbelinking, and would wait for the flush
-     * that waits for it.
-     */
-    if (dcontext != NULL && is_couldbelinking(dcontext))
-        enter_nolinking(dcontext, NULL, false);
     os_terminate_with_code(dcontext, /* dcontext is required */
                            TERMINATE_CLEANUP | TERMINATE_PROCESS, exit_code);
     CLIENT_ASSERT(false, "shouldn't get here");
