@@ -11278,6 +11278,27 @@ handle_modified_code(dcontext_t *dcontext, cache_pc instr_cache_pc, app_pc instr
                 flush_start + flush_size);
         }
     } else {
+        if (DYNAMO_OPTION(lab_poison) == 1 && info.overlap &&
+            !(f != NULL && TESTANY(FRAG_IS_TRACE, f->flags))) {
+            /* LAB ONLY: the writer's fragment overlaps the region but its area list did
+             * not: who freed or deleted it, and the writer's synch state.
+             */
+            extern uint vmp_thread_bits(dcontext_t * dc);
+            extern uint vmp_flushtime(dcontext_t * dc);
+            extern void vmp_fring_dump(void *f);
+            print_file(STDERR,
+                       "VMPSMC2 writer tid %d bits 0x%x at_syscall %d flushtime %d global %d"
+                       " flush %d; F " PFX " flags 0x%x tag " PFX " also " PFX
+                       "; region " PFX "-" PFX " target " PFX "\n",
+                       d_r_get_thread_id(), vmp_thread_bits(dcontext),
+                       (int)get_at_syscall(dcontext), (int)vmp_flushtime(dcontext),
+                       (int)flushtime_global, (int)vmp_flush_no_pub(), f,
+                       f == NULL ? 0 : f->flags, f == NULL ? NULL : f->tag,
+                       f == NULL ? NULL : f->also.also_vmarea, base_pc, base_pc + size,
+                       target);
+            if (f != NULL)
+                vmp_fring_dump(f);
+        }
         ASSERT(!info.overlap || (f != NULL && TESTANY(FRAG_IS_TRACE, f->flags)));
         /* instr not in region, so move entire region off the executable list */
         flush_start = base_pc;

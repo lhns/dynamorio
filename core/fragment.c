@@ -2530,14 +2530,14 @@ typedef struct {
     void *f, *who;
     uint tid, ft;
 } vmp_fring_t;
-static vmp_fring_t vmp_fring[0x4000];
+static vmp_fring_t vmp_fring[0x10000];
 static volatile uint vmp_fring_idx;
 void
 vmp_fring_dump(void *f)
 {
     uint n = vmp_fring_idx, k, found = 0;
-    for (k = 1; k <= 0x4000 && k <= n && found < 3; k++) {
-        vmp_fring_t *r = &vmp_fring[(n - k) & 0x3fff];
+    for (k = 1; k <= 0x10000 && k <= n && found < 3; k++) {
+        vmp_fring_t *r = &vmp_fring[(n - k) & 0xffff];
         if (r->f != f)
             continue;
         found++;
@@ -2556,7 +2556,7 @@ void
 fragment_free(dcontext_t *dcontext, fragment_t *f)
 {
     if (DYNAMO_OPTION(lab_poison) == 1) {
-        uint vi = __sync_fetch_and_add(&vmp_fring_idx, 1) & 0x3fff;
+        uint vi = __sync_fetch_and_add(&vmp_fring_idx, 1) & 0xffff;
         vmp_fring[vi].f = f;
         vmp_fring[vi].who = __builtin_return_address(0);
         vmp_fring[vi].tid = (uint)d_r_get_thread_id();

@@ -612,6 +612,18 @@ last_exit_deleted(dcontext_t *dcontext)
     ldata->linkstub_deleted_fragment.tag = dcontext->last_fragment->tag;
     ldata->linkstub_deleted_fragment.flags |= FRAG_FAKE;
 #ifdef DEBUG_MEMORY
+    if (DYNAMO_OPTION(lab_poison) == 1 &&
+        dcontext->last_fragment->flags == HEAP_UNALLOCATED_UINT) {
+        /* LAB ONLY: the fragment this thread last ran was freed: by whom */
+        extern void vmp_fring_dump(void *f);
+        extern uint vmp_thread_bits(dcontext_t * dc);
+        extern uint vmp_flushtime(dcontext_t * dc);
+        print_file(STDERR, "VMPLAST tid %d last_fragment " PFX " bits 0x%x flushtime %d global %d\n",
+                   d_r_get_thread_id(), dcontext->last_fragment,
+                   vmp_thread_bits(dcontext), (int)vmp_flushtime(dcontext),
+                   (int)flushtime_global);
+        vmp_fring_dump(dcontext->last_fragment);
+    }
     ASSERT(dcontext->last_fragment->flags != HEAP_UNALLOCATED_UINT);
     ASSERT(dcontext->last_fragment->id != HEAP_UNALLOCATED_UINT);
 #endif
