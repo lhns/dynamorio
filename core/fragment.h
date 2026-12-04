@@ -1011,6 +1011,9 @@ fragment_overlaps(dcontext_t *dcontext, fragment_t *f, byte *region_start,
 bool
 is_self_flushing(void);
 
+dcontext_t *
+flush_trace_owner_of_entry(void *entry);
+
 bool
 is_self_allsynch_flushing(void);
 

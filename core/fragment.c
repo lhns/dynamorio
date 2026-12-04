@@ -5984,6 +5984,25 @@ DECLARE_NEVERPROT_VAR(static int num_flushed, 0);
 DECLARE_NEVERPROT_VAR(static int flush_last_stage, 0);
 #endif
 
+/* Returns the thread in this flush's snapshot whose trace in progress holds entry on one
+ * of its area lists, or NULL.  For the flusher's walk: it uses the snapshot taken at
+ * synch time under thread_initexit_lock, which the flusher still holds, as
+ * get_list_of_threads()'s all_threads_lock ranks below the locks the walk holds.
+ */
+dcontext_t *
+flush_trace_owner_of_entry(void *entry)
+{
+    int i;
+    ASSERT(is_self_flushing());
+    ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
+    for (i = 0; i < flush_num_threads; i++) {
+        dcontext_t *dc = flush_threads[i]->dcontext;
+        if (dc != NULL && is_building_trace(dc) && trace_lists_hold(dc, entry))
+            return dc;
+    }
+    return NULL;
+}
+
 static void
 flush_fragments_free_futures(app_pc base, size_t size)
 {

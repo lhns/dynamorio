@@ -8873,25 +8873,6 @@ vm_list_contains(void *vmlist, void *entry)
     return false;
 }
 
-/* Returns the thread whose trace in progress has entry on one of its area lists, or NULL.
- * Caller holds thread_initexit_lock, as a flusher does.
- */
-static dcontext_t *
-trace_owner_of_entry(fragment_t *entry)
-{
-    thread_record_t **threads;
-    int num, i;
-    dcontext_t *owner = NULL;
-    get_list_of_threads(&threads, &num);
-    for (i = 0; i < num && owner == NULL; i++) {
-        dcontext_t *dc = threads[i]->dcontext;
-        if (dc != NULL && is_building_trace(dc) && trace_lists_hold(dc, entry))
-            owner = dc;
-    }
-    global_heap_free(threads, num * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
-    return owner;
-}
-
 /* A flush squashes each thread's trace in progress whose area list overlaps the flush
  * region (flush_fragments_thread_unlink()), but an area can grow into the region after
  * that check: threads not linking (e.g., at a syscall) still add and merge areas.  The
@@ -8910,7 +8891,7 @@ squash_traces_on_fraglist(vm_area_t *area)
     for (entry = area->custom.frags; entry != NULL; entry = next) {
         next = FRAG_NEXT(entry);
         if (FRAG_MULTI_INIT(entry)) {
-            dcontext_t *owner = trace_owner_of_entry(entry);
+            dcontext_t *owner = flush_trace_owner_of_entry(entry);
             if (owner != NULL) {
                 LOG(GLOBAL, LOG_FRAGMENT | LOG_VMAREAS, 2,
                     "\tsquashing trace of thread " TIDFMT " grown into the flush\n",
