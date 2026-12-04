@@ -10940,7 +10940,13 @@ handle_modified_code(dcontext_t *dcontext, cache_pc instr_cache_pc, app_pc instr
                 flush_start + flush_size);
         }
     } else {
-        ASSERT(!info.overlap || (f != NULL && TESTANY(FRAG_IS_TRACE, f->flags)));
+        /* info.overlap without the bb's pages in the region: a trace, whose other
+         * blocks can lie elsewhere, or a fragment another thread's flush deleted,
+         * for which the fast area check above is skipped and info only says the
+         * instr is in f.
+         */
+        ASSERT(!info.overlap ||
+               (f != NULL && TESTANY(FRAG_IS_TRACE | FRAG_WAS_DELETED, f->flags)));
         /* instr not in region, so move entire region off the executable list */
         flush_start = base_pc;
         flush_size = size;
