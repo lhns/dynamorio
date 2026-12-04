@@ -545,7 +545,7 @@ typedef struct _thread_sig_info_t {
     /* Lab only: the mcontext at the last vfork's return, and deliveries left to print. */
     int diag_armed;
     int diag_sr;
-    priv_mcontext_t diag_ret;
+    reg_t diag_ret[6]; /* pc sp rbp r12 rbx r13 */
 } thread_sig_info_t;
 
 /***************************************************************************

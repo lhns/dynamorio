@@ -1570,7 +1570,12 @@ signal_diag_vfork_returned(dcontext_t *dcontext, ptr_int_t child)
                 pend_sc++;
         }
     }
-    info->diag_ret = *mc;
+    info->diag_ret[0] = (reg_t)mc->pc;
+    info->diag_ret[1] = mc->xsp;
+    info->diag_ret[2] = mc->xbp;
+    info->diag_ret[3] = mc->r12;
+    info->diag_ret[4] = mc->xbx;
+    info->diag_ret[5] = mc->r13;
     info->diag_armed = 3;
     print_file(STDERR,
                "@@R tid %d child %d pc " PFX " sp " PFX " rbp " PFX " r12 " PFX
@@ -1592,9 +1597,9 @@ diag_delivery(dcontext_t *dcontext, thread_sig_info_t *info, int sig, sigcontext
                " r12 " PFX " rbx " PFX " r13 " PFX " | ret pc " PFX " sp " PFX
                " rbp " PFX " r12 " PFX " rbx " PFX " r13 " PFX "\n",
                d_r_get_thread_id(), sig, where, use_sc, sc->SC_XIP, sc->SC_XSP,
-               sc->SC_XBP, sc->r12, sc->SC_XBX, sc->r13, info->diag_ret.pc,
-               info->diag_ret.xsp, info->diag_ret.xbp, info->diag_ret.r12,
-               info->diag_ret.xbx, info->diag_ret.r13);
+               sc->SC_XBP, sc->r12, sc->SC_XBX, sc->r13, info->diag_ret[0],
+               info->diag_ret[1], info->diag_ret[2], info->diag_ret[3],
+               info->diag_ret[4], info->diag_ret[5]);
 }
 
 void
