@@ -316,6 +316,12 @@ static bool
 execute_handler_from_dispatch(dcontext_t *dcontext, int sig);
 
 static void
+receive_unblock(thread_sig_info_t *info);
+
+static void
+overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
+
+static void
 execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
                        byte *cur_xsp);
 
@@ -4264,6 +4270,8 @@ copy_frame_to_stack(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
          * and we won't return there.
          */
         info->nested_pending_ok = true;
+        if (info->accessing_sigpending)
+            receive_unblock(info);
         /* Just throw away this signal and deliver SIGSEGV instead with the
          * same sigcontext, like the kernel does.
          */
@@ -5675,6 +5683,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pend = special_heap_alloc(info->sigheap);
             ASSERT(sig > 0 && sig <= MAX_SIGNUM);
             info->num_pending++;
+            overflow_block(info, sig, ucxt);
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
                 info->multiple_pending_units = true;
@@ -5728,7 +5737,17 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     info->sigpending[sig]->use_sigcontext = true;
                 }
             }
-
+            /* Real-time signals are delivered in the order sent, and delivery takes
+             * the head: the new one goes last.
+             */
+            if (sig_is_real_time(sig) && pend->next != NULL) {
+                sigpending_t *last = pend->next;
+                while (last->next != NULL)
+                    last = last->next;
+                info->sigpending[sig] = pend->next;
+                pend->next = NULL;
+                last->next = pend;
+            }
         } else {
             /* For clients, we document that we do not pass to them
              * unless we're prepared to deliver to app.  We would have
@@ -7933,6 +7952,105 @@ carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
     to->use_sigcontext = true;
 }
 
+/* A signal that arrives while receive_pending_signal() works on the pending list
+ * cannot be recorded there, and record_pending_signal() drops it (i#194): natively it
+ * would not be lost.  So the asynchronous signals stay in the kernel meanwhile,
+ * queued in the order sent: blocked for the duration, and unblocked
+ * (receive_unblock()) before anything else.  Not DR's suspend signal, nor the nudge,
+ * nor the synchronous faults, which must get through.
+ */
+static void
+async_signal_set(kernel_sigset_t *set)
+{
+    kernel_sigfillset(set);
+    kernel_sigdelset(set, SUSPEND_SIGNAL);
+    kernel_sigdelset(set, NUDGESIG_SIGNUM);
+    kernel_sigdelset(set, SIGSEGV);
+    kernel_sigdelset(set, SIGBUS);
+    kernel_sigdelset(set, SIGILL);
+    kernel_sigdelset(set, SIGFPE);
+    kernel_sigdelset(set, SIGTRAP);
+}
+
+static void
+receive_block(thread_sig_info_t *info)
+{
+    kernel_sigset_t set, old;
+    async_signal_set(&set);
+    sigprocmask_syscall(SIG_BLOCK, &set, &old, sizeof(set));
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&old, sig))
+            kernel_sigdelset(&set, sig);
+    }
+    info->receive_blocked = set;
+}
+
+/* Undoes receive_block(), and overflow_block() for a signal none of which is pending
+ * here any more or once the pending list is half empty,
+ * except for a signal blocked for the app in the kernel since
+ * (kernel_ignored_blocks_sync()), which stays blocked.  Unblocking is relative, so it
+ * keeps any other change made meanwhile.
+ */
+static void
+receive_unblock(thread_sig_info_t *info)
+{
+    kernel_sigset_t set = info->receive_blocked;
+    kernel_sigemptyset(&info->receive_blocked);
+    bool half_empty = info->num_pending <= DYNAMO_OPTION(max_pending_signals) / 2;
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&info->overflow_blocked, sig) &&
+            (half_empty || info->sigpending[sig] == NULL)) {
+            kernel_sigaddset(&set, sig);
+            kernel_sigdelset(&info->overflow_blocked, sig);
+        }
+    }
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (kernel_sigismember(&info->kernel_blocked_for_app, sig))
+            kernel_sigdelset(&set, sig);
+    }
+    sigprocmask_syscall(SIG_UNBLOCK, &set, NULL, sizeof(set));
+}
+
+/* Near max_pending_signals the pending list would need a new heap unit, which is
+ * unsafe to allocate here: further instances of the signal just recorded stay in the
+ * kernel instead, blocked in the interrupted context's mask (restored by our
+ * sigreturn) until none of it is pending here or the list is half empty
+ * (receive_unblock()).  The kernel keeps real-time ones queued in order, behind the
+ * ones pending here.  Only that signal: entries the app blocks do not drain, and other
+ * signals must still get through.
+ */
+static void
+overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
+{
+    if (info->num_pending + 2 < DYNAMO_OPTION(max_pending_signals))
+        return;
+    kernel_sigset_t set;
+    async_signal_set(&set);
+    if (!kernel_sigismember(&set, sig) || kernel_sigismember(SIGMASK_FROM_UCXT(ucxt), sig))
+        return;
+    kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
+    kernel_sigaddset(&info->overflow_blocked, sig);
+}
+
+/* At each cache entry: receive_pending_signal() must have undone receive_block() on
+ * every way out that leaves the thread running; otherwise the thread would keep the
+ * asynchronous signals blocked for good.
+ */
+void
+signal_check_receive_unblocked(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info == NULL)
+        return;
+    for (int i = 0; i < _NSIG_WORDS; i++) {
+        if (info->receive_blocked.sig[i] != 0) {
+            ASSERT(false && "left receive_pending_signal() with signals blocked");
+            receive_unblock(info);
+            return;
+        }
+    }
+}
+
 void
 receive_pending_signal(dcontext_t *dcontext)
 {
@@ -7949,6 +8067,7 @@ receive_pending_signal(dcontext_t *dcontext)
     /* "lock" the array to prevent a new signal that interrupts this bit of
      * code from prepended or deleting from the array while we're accessing it
      */
+    receive_block(info);
     info->accessing_sigpending = true;
     /* barrier to prevent compiler from moving the above write below the loop */
     __asm__ __volatile__("" : : : "memory");
@@ -8040,12 +8159,15 @@ receive_pending_signal(dcontext_t *dcontext)
     /* barrier to prevent compiler from moving the below write above the loop */
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
-
     /* we only clear this on a call to us where we find NO pending signals */
     if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
         dcontext->signals_pending = 0;
     }
+    /* Last: a signal held back meanwhile arrives right here and sets signals_pending,
+     * which must not be cleared after it.
+     */
+    receive_unblock(info);
 }
 
 /* Returns false if should NOT issue syscall. */
