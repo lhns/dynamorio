@@ -5460,6 +5460,42 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 ostd->syscall_eintr_by_us = true;
 #endif
             }
+#if defined(LINUX) && defined(X86) && defined(X64)
+            else if (in_fcache_enter_unchecked(dcontext, pc) &&
+                     get_syscall_method() == SYSCALL_METHOD_SYSCALL &&
+                     os_syscall_may_block(dcontext)) {
+                /* The window between the last check of signals_pending (in
+                 * fcache_enter, which dispatch sets up for a syscall that is not
+                 * ignorable) and the syscall instruction: the signal was not noticed
+                 * and the syscall would sleep with it pending.  Natively the kernel
+                 * would have ended the syscall with EINTR, for it checks for a pending
+                 * signal before it sleeps.  We do that for it: the thread goes on
+                 * from after the syscall instruction with the app's registers (as
+                 * fcache_enter would have restored them) and -EINTR, as if the kernel
+                 * had interrupted the syscall (and restarts it per SA_RESTART below).
+                 * Natively the kernel returns -ERESTARTSYS and the like for some of
+                 * these; the post-syscall path of DR deals with the EINTR it sees.
+                 */
+                sig_full_cxt_t sc_full;
+                priv_mcontext_t *mc = get_mcontext(dcontext);
+                LOG(THREAD, LOG_ASYNCH, 2,
+                    "Signal %d before syscall %d entered (pc " PFX "): ending it
+", sig,
+                    dcontext->sys_num, pc);
+                sig_full_initialize(&sc_full, ucxt);
+                mcontext_to_sigcontext(&sc_full, mc, DR_MC_ALL);
+                orig_retval_reg = mc->xax;
+                pc = (byte *)after_do_syscall_addr(dcontext);
+                sc->SC_XIP = (reg_t)pc;
+                sc->SC_RETURN_REG = -EINTR;
+                /* What the syscall instruction does. */
+                sc->SC_XCX = (reg_t)pc;
+                sc->SC_R11 = mc->xflags;
+                at_auto_restart_syscall = true;
+                ostd->syscall_eintr_by_us = true;
+                os_syscall_not_entered(dcontext);
+            }
+#endif
         }
         /* This could come from another thread's SYS_kill (via our gen do_syscall) */
         DOLOG(1, LOG_ASYNCH, {
