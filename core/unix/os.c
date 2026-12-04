@@ -8846,6 +8846,9 @@ pre_system_call(dcontext_t *dcontext)
         if (ret != 0) {
             execute_syscall = false;
             set_failure_return_val(dcontext, ret);
+        } else {
+            /* Last, once DR has done with its own faults. */
+            signal_exec_pre(dcontext);
         }
         break;
     }
@@ -9028,9 +9031,19 @@ pre_system_call(dcontext_t *dcontext)
         else
 #    endif
             dcontext->sys_param3 = sys_param(dcontext, 3);
+        /* The kernel holds what the app blocks (kernel_mask_apply()), so a signalfd of
+         * signals it can hold is the kernel's own.  One with a signal it cannot (a
+         * fault, an alarm DR multiplexes, DR's own) keeps our pipe emulation, and keeps
+         * its signals out of the kernel's hold.
+         */
+        if (!signalfd_uses_pipe(dcontext, (int)dcontext->sys_param0,
+                                (kernel_sigset_t *)dcontext->sys_param1,
+                                (size_t)dcontext->sys_param2))
+            break;
         new_result = handle_pre_signalfd(
             dcontext, (int)dcontext->sys_param0, (kernel_sigset_t *)dcontext->sys_param1,
             (size_t)dcontext->sys_param2, (int)dcontext->sys_param3);
+        signal_kernel_mask_resync(dcontext);
         execute_syscall = false;
         /* since non-Mac, we can use this even if the call failed */
         set_success_return_val(dcontext, new_result);
@@ -9165,14 +9178,13 @@ pre_system_call(dcontext_t *dcontext)
 #    endif
 #endif
 #ifdef LINUX
-#    ifdef SYS_rt_sigtimedwait_time64
-    case SYS_rt_sigtimedwait_time64: /* 421 */
-#    endif
-    case SYS_rt_sigtimedwait: /* 177 */
     case SYS_rt_sigqueueinfo: /* 178 */
     case SYS_rt_tgsigqueueinfo:
 #endif
-    case IF_MACOS_ELSE(SYS_sigpending, SYS_rt_sigpending): { /* 176 */
+#ifdef MACOS
+    case SYS_sigpending: /* 176 */
+#endif
+    {
         /* XXX i#92: handle all of these syscalls! */
         LOG(THREAD, LOG_ASYNCH | LOG_SYSCALLS, 1,
             "WARNING: unhandled signal system call %d\n", dcontext->sys_num);
@@ -9181,6 +9193,41 @@ pre_system_call(dcontext_t *dcontext)
         break;
     }
 #ifdef LINUX
+    case SYS_rt_sigpending: { /* 176 */
+        /* The kernel answers for what it holds for the app; post adds this thread's
+         * signals DR holds.
+         */
+        dcontext->sys_param0 = sys_param(dcontext, 0);
+        dcontext->sys_param1 = sys_param(dcontext, 1);
+        break;
+    }
+#    ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64: /* 421 */
+#    endif
+    case SYS_rt_sigtimedwait: { /* 177 */
+        /* The kernel waits for what it holds for the app.  A signal DR holds for this
+         * thread (one that came in inside a handler of the app's that blocks it, say)
+         * is older and goes first.
+         */
+        kernel_sigset_t *uset = (kernel_sigset_t *)sys_param(dcontext, 0);
+        kernel_siginfo_t *uinfo = (kernel_siginfo_t *)sys_param(dcontext, 1);
+        kernel_sigset_t set;
+        if (uset != NULL && sys_param(dcontext, 3) == sizeof(set) &&
+            d_r_safe_read(uset, sizeof(set), &set)) {
+            kernel_siginfo_t si;
+            int sig = signal_dr_held_take(dcontext, &set, &si);
+            if (sig != 0) {
+                execute_syscall = false;
+                if (uinfo == NULL || safe_write_ex(uinfo, sizeof(si), &si, NULL)) {
+                    set_success_return_val(dcontext, sig);
+                } else {
+                    set_failure_return_val(dcontext, EFAULT);
+                    DODEBUG({ dcontext->expect_last_syscall_to_fail = true; });
+                }
+            }
+        }
+        break;
+    }
 #    ifdef SYS_ppoll_time64
     case SYS_ppoll_time64:
 #    endif
@@ -10598,6 +10645,7 @@ post_system_call(dcontext_t *dcontext)
         mark_thread_execve(dcontext->thread_record, false);
         ASSERT(result < 0);
         LOG(THREAD, LOG_SYSCALLS, 2, "syscall: execve failed\n");
+        signal_exec_failed(dcontext);
         handle_execve_post(dcontext);
         /* Don't 'break' as we have an ASSERT(success) just below
          * the switch(). */
@@ -10692,6 +10740,16 @@ post_system_call(dcontext_t *dcontext)
     }
 #endif
 #ifdef LINUX
+    case SYS_rt_sigpending: {
+        if (success && dcontext->sys_param1 == sizeof(kernel_sigset_t)) {
+            kernel_sigset_t set;
+            if (d_r_safe_read((void *)dcontext->sys_param0, sizeof(set), &set)) {
+                signal_dr_held_pending(dcontext, &set);
+                safe_write_ex((void *)dcontext->sys_param0, sizeof(set), &set, NULL);
+            }
+        }
+        break;
+    }
 #    ifdef SYS_ppoll_time64
     case SYS_ppoll_time64:
 #    endif
