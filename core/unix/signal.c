@@ -1959,6 +1959,32 @@ get_and_initialize_xstate_buffer(dcontext_t *dcontext)
 }
 #endif
 
+/* A process-wide signal still pending here when the thread exits (one the app blocks,
+ * or one that came in on the way out) would natively stay pending for the process
+ * and go to another thread.  Our list dies with the thread, so it goes back to the
+ * kernel, which routes it as natively.  A thread-directed one dies with the thread,
+ * as natively.  Nothing to do once the process is exiting.
+ */
+static void
+requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
+{
+    kernel_siginfo_t *siginfo = &pend->rt_frame.info;
+    sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
+    if (dynamo_exited || is_last_app_thread() ||
+        !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
+                                (byte *)sc->SC_XSP))
+        return;
+    /* The kernel takes another thread's si_code >= 0 only from kill(). */
+    if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
+        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
+        /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
+        RSTATS_INC(num_signals_dropped);
+        LOG(THREAD, LOG_ASYNCH, 1, "failed to requeue held signal %d at exit\n", sig);
+        return;
+    }
+    LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n", sig);
+}
+
 void
 signal_thread_exit(dcontext_t *dcontext, bool other_thread)
 {
@@ -2039,14 +2065,22 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
                              sizeof(int) HEAPACCT(ACCT_OTHER));
         }
     }
+    /* The pending queue is per-thread and not shared.  It is emptied before any
+     * signal goes back to the process, which can route one straight back here.
+     */
+    sigpending_t *held[SIGARRAY_SIZE];
     for (i = 1; i <= MAX_SIGNUM; i++) {
-        /* pending queue is per-thread and not shared */
-        while (info->sigpending[i] != NULL) {
-            sigpending_t *temp = info->sigpending[i];
-            info->sigpending[i] = temp->next;
+        held[i] = info->sigpending[i];
+        info->sigpending[i] = NULL;
+    }
+    info->num_pending = 0;
+    for (i = 1; i <= MAX_SIGNUM; i++) {
+        while (held[i] != NULL) {
+            sigpending_t *temp = held[i];
+            held[i] = temp->next;
+            requeue_held_at_exit(dcontext, i, temp);
             special_heap_free(info->sigheap, temp);
         }
-        info->num_pending = 0;
     }
     /* If no detach flag is set, we assume that this thread is on its way to exit.
      * In order to prevent receiving signals while a thread is on its way to exit
