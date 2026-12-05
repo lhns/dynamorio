@@ -303,6 +303,10 @@ sigfd_pipe_free(dcontext_t *dcontext, void *ptr)
                 if (info->signalfd[sig] == pipe)
                     info->signalfd[sig] = NULL;
             }
+            /* The kernel can hold these signals for the app now: not applied from
+             * here, as the thread may be in the middle of changing its mask.
+             */
+            info->kernel_mask_stale = true;
         }
         os_close_protected(pipe->write_fd);
         os_close_protected(pipe->read_fd);
@@ -386,6 +390,37 @@ handle_post_extended_syscall_sigmasks(dcontext_t *dcontext, bool success)
      */
     info->pre_syscall_app_sigprocmask_valid = false;
     signal_set_mask(dcontext, &info->pre_syscall_app_sigprocmask);
+}
+
+bool
+signalfd_uses_pipe(dcontext_t *dcontext, int fd, kernel_sigset_t *mask, size_t sizemask)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigset_t set;
+    if (fd != -1) {
+        /* An update of a signalfd: ours if we made it. */
+        bool found;
+        TABLE_RWLOCK(sigfd_table, read, lock);
+        found = generic_hash_lookup(GLOBAL_DCONTEXT, sigfd_table, fd) != NULL;
+        TABLE_RWLOCK(sigfd_table, read, unlock);
+        return found;
+    }
+    if (sizemask == sizeof(sigset_t)) {
+        sigset_t libc_set;
+        if (!d_r_safe_read(mask, sizeof(libc_set), &libc_set))
+            return false;
+        copy_sigset_to_kernel_sigset(&libc_set, &set);
+    } else if (sizemask != sizeof(kernel_sigset_t) ||
+               !d_r_safe_read(mask, sizeof(set), &set)) {
+        return false; /* the kernel reports the error */
+    }
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP)
+            continue;
+        if (kernel_sigismember(&set, sig) && !kernel_may_hold_for_app(info, sig))
+            return true;
+    }
+    return false;
 }
 
 ptr_int_t
