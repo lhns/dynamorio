@@ -6587,8 +6587,11 @@ main_signal_handler_C(byte *xsp)
         }
     }
     if (dcontext == NULL &&
-        /* Check for a temporarily-native thread we're synch-ing with. */
-        (sig == SUSPEND_SIGNAL
+        /* Check for a temporarily-native thread we're synch-ing with.  Only for our
+         * own suspend: the app's 48 can come while this thread holds all_threads_lock
+         * in its init (add_thread()), which thread_lookup() takes.
+         */
+        (is_signal_for_us(siginfo, SUSPEND_SIGNAL)
 #ifdef X86
          ||
          (INTERNAL_OPTION(safe_read_tls_init) &&
@@ -6631,13 +6634,15 @@ main_signal_handler_C(byte *xsp)
              */
             return;
 #ifdef LINUX
-        } else if (sig == SUSPEND_SIGNAL && dcontext == NULL && dynamo_started &&
+        } else if (sig == SUSPEND_SIGNAL && dynamo_started &&
                    !is_signal_for_us(siginfo, SUSPEND_SIGNAL)) {
-            /* The app's own: this thread is starting or exiting, and keeps our
-             * signal unblocked only for our synch (natively the app blocks
-             * everything across clone).  Back to the process, for a thread that
-             * can take it: once we run the app, one has a dcontext.  Taken for a
-             * takeover, it crashed here (no thread data).
+            /* The app's own: this thread is starting or exiting (no dcontext, or its
+             * signal data not yet set up), and keeps our signal unblocked only for
+             * our synch (natively the app blocks everything across clone).  Back to
+             * the process, for a thread that can take it: once we run the app, one
+             * has a dcontext.  Taken for a takeover, it crashed here (no thread
+             * data); delivered natively, the app's handler would run in a thread
+             * its libc has not set up.
              */
             LOG(GLOBAL, LOG_ASYNCH, 1,
                 "app's signal %d in thread %d with no dcontext: requeued\n", sig,
