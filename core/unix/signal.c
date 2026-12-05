@@ -1966,14 +1966,17 @@ get_and_initialize_xstate_buffer(dcontext_t *dcontext)
  * or one that came in on the way out) would natively stay pending for the process
  * and go to another thread.  Our list dies with the thread, so it goes back to the
  * kernel, which routes it as natively.  A thread-directed one dies with the thread,
- * as natively.  Nothing to do once the process is exiting.
+ * as natively.  Nothing to do once the process is exiting, nor for a thread of another
+ * group: a vfork child's record is cleaned up by its parent
+ * (cleanup_after_vfork_child_death()), and what the dead child held died with its group.
  */
 static void
 requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
 {
     kernel_siginfo_t *siginfo = &pend->rt_frame.info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
-    if (dynamo_exited || is_last_app_thread() ||
+    if (dynamo_exited || dcontext->owning_process != get_process_id() ||
+        is_last_app_thread() ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
                                 (byte *)sc->SC_XSP))
         return;
@@ -8410,6 +8413,11 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
         if (trecs[i]->dcontext == dcontext)
             continue;
         if (IS_CLIENT_THREAD(trecs[i]->dcontext))
+            continue;
+        /* A vfork child's group shares our memory but not our signals: our tgid
+         * would not reach it, and the signal counted as sent would be lost.
+         */
+        if (trecs[i]->dcontext->owning_process != get_process_id())
             continue;
         thread_sig_info_t *tgt_info =
             (thread_sig_info_t *)trecs[i]->dcontext->signal_field;
