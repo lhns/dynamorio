@@ -1973,6 +1973,9 @@ requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
 {
     kernel_siginfo_t *siginfo = &pend->rt_frame.info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
+    print_file(STDERR, "LABV requeue sig %d tid %d owner %d getpid %d self %d\n", sig,
+               (int)dcontext->owning_thread, (int)dcontext->owning_process,
+               (int)get_process_id(), (int)get_sys_thread_id());
     if (dynamo_exited || is_last_app_thread() ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
                                 (byte *)sc->SC_XSP))
