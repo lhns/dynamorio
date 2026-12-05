@@ -375,6 +375,8 @@ handle_pre_extended_syscall_sigmasks(dcontext_t *dcontext, kernel_sigset_t *sigm
     signal_set_mask(dcontext, sigmask);
     /* Make sure we deliver pending signals that are now unblocked. */
     check_signals_pending(dcontext, info);
+    /* The process's held instances of them come here, as signals we then take. */
+    signal_process_held_unblocked(dcontext);
     *pending = dcontext->signals_pending;
     return true;
 }

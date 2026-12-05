@@ -524,6 +524,7 @@ enum {
     LOCK_RANK(pcache_dir_check_lock),
 #    ifdef UNIX
     LOCK_RANK(suspend_lock),
+    LOCK_RANK(sighand_held_lock), /* > thread_initexit_lock, < sigmask_lock, < heap */
     LOCK_RANK(sighand_lock), /* < sigmask_lock */
     LOCK_RANK(sigmask_lock), /* > sighand_lock */
 #    endif

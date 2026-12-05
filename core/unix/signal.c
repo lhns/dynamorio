@@ -344,6 +344,14 @@ execute_default_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *fram
 static bool
 reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig);
 
+#if defined(LINUX) && defined(X86) && defined(X64)
+static void
+process_held_move(dcontext_t *dcontext, bool own_initexit);
+#endif
+
+static void
+process_held_free(sighand_info_t *sh);
+
 static bool
 handle_alarm(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt);
 
@@ -1488,6 +1496,7 @@ signal_info_init_sigaction(dcontext_t *dcontext, thread_sig_info_t *info)
     memset(info->sighand, 0, SIGARRAY_SIZE * sizeof(*info->sighand));
     memset(&info->restorer_valid, -1, SIGARRAY_SIZE * sizeof(info->restorer_valid[0]));
     ASSIGN_INIT_LOCK_FREE(info->sighand->lock, sighand_lock);
+    ASSIGN_INIT_LOCK_FREE(info->sighand->held_lock, sighand_held_lock);
     for (int i = 1; i <= MAX_SIGNUM; i++) {
         if (!EMULATE_SIGMASK(info, i))
             continue;
@@ -1540,6 +1549,8 @@ signal_info_exit_sigaction(dcontext_t *dcontext, thread_sig_info_t *info,
             handler_free(dcontext, info->sighand->action[i], sizeof(kernel_sigaction_t));
         }
     }
+    process_held_free(info->sighand);
+    DELETE_LOCK(info->sighand->held_lock);
     DELETE_LOCK(info->sighand->lock);
     handler_free(dcontext, info->sighand, SIGARRAY_SIZE * sizeof(*info->sighand));
     info->sighand = NULL;
@@ -1960,6 +1971,17 @@ signal_fork_init(dcontext_t *dcontext)
      */
     interrupted_shared_threads = NULL;
     info->interrupted_next = NULL;
+    /* Natively a child starts with nothing pending.  Its copy of held_lock may have
+     * been held by another thread of the parent.  The nodes stay in the copied heap.
+     */
+    d_r_mutex_fork_reset(&info->sighand->held_lock);
+    info->sighand->held = NULL;
+    info->sighand->held_tail = NULL;
+    info->sighand->num_held = 0;
+    memset(info->sighand->held_count, 0, sizeof(info->sighand->held_count));
+    info->sighand->held_seq = 0;
+    info->sighand->num_waiters = 0;
+    ((os_thread_data_t *)dcontext->os_field)->sigwait_counted = false;
     if (info->sighand->is_shared) {
         info->sighand->is_shared = false;
         info->sighand->refcount = 0;
@@ -2066,25 +2088,74 @@ get_and_initialize_xstate_buffer(dcontext_t *dcontext)
  * group: a vfork child's record is cleaned up by its parent
  * (cleanup_after_vfork_child_death()), and what the dead child held died with its group.
  */
+static bool
+requeue_to_process(int sig, kernel_siginfo_t *siginfo)
+{
+    /* The kernel takes another thread's si_code >= 0 only from kill(). */
+    if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
+        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
+        /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
+        RSTATS_INC(num_signals_dropped);
+        LOG(GLOBAL, LOG_ASYNCH, 1, "failed to requeue held signal %d\n", sig);
+        return false;
+    }
+    return true;
+}
+
+/* On a detach, what the last thread holds for the process goes back to the kernel
+ * once that thread has the app's mask (signal_thread_exit()): under ours, which keeps
+ * 48 and the alarms unblocked, the kernel would hand it straight back to this thread.
+ * Only the detaching thread, the last one under DR, uses this list.
+ */
+typedef struct _detach_requeue_t {
+    kernel_siginfo_t info;
+    int sig;
+    struct _detach_requeue_t *next;
+} detach_requeue_t;
+static detach_requeue_t *detach_requeue, *detach_requeue_tail;
+
+static void
+detach_requeue_add(int sig, kernel_siginfo_t *siginfo)
+{
+    detach_requeue_t *r = global_heap_alloc(sizeof(*r) HEAPACCT(ACCT_OTHER));
+    r->info = *siginfo;
+    r->sig = sig;
+    r->next = NULL;
+    if (detach_requeue_tail == NULL)
+        detach_requeue = r;
+    else
+        detach_requeue_tail->next = r;
+    detach_requeue_tail = r;
+}
+
+static void
+detach_requeue_flush(void)
+{
+    while (detach_requeue != NULL) {
+        detach_requeue_t *r = detach_requeue;
+        detach_requeue = r->next;
+        requeue_to_process(r->sig, &r->info);
+        global_heap_free(r, sizeof(*r) HEAPACCT(ACCT_OTHER));
+    }
+    detach_requeue_tail = NULL;
+}
+
 static void
 requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
 {
     kernel_siginfo_t *siginfo = &pend->rt_frame.info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
     if (dynamo_exited || dcontext->owning_process != get_process_id() ||
-        is_last_app_thread() ||
+        (is_last_app_thread() && !doing_detach) ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
                                 (byte *)sc->SC_XSP))
         return;
-    /* The kernel takes another thread's si_code >= 0 only from kill(). */
-    if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
-        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
-        /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
-        RSTATS_INC(num_signals_dropped);
-        LOG(THREAD, LOG_ASYNCH, 1, "failed to requeue held signal %d at exit\n", sig);
-        return;
+    if (is_last_app_thread())
+        detach_requeue_add(sig, siginfo);
+    else if (requeue_to_process(sig, siginfo)) {
+        LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n",
+            sig);
     }
-    LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n", sig);
 }
 
 void
@@ -2123,6 +2194,17 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         heap_free(dcontext, info->xstate_alloc,
                   signal_frame_extra_size(true) HEAPACCT(ACCT_OTHER));
     }
+#endif
+
+#if defined(LINUX) && defined(X86) && defined(X64)
+    /* What we staged is the process's: moved, not requeued, which would bring it back
+     * to a thread that blocks it.  Not for a vfork child's group (see
+     * requeue_held_at_exit()) nor the last thread.
+     */
+    signal_waiter_count(dcontext, false);
+    if (info->num_staged > 0 && !dynamo_exited &&
+        dcontext->owning_process == get_process_id() && !is_last_app_thread())
+        process_held_move(dcontext, true /*own_initexit*/);
 #endif
 
     /* XXX: w/ shared handlers, if parent (the owner here) dies,
@@ -2195,6 +2277,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
      */
     if (!other_thread && doing_detach)
         signal_swap_mask(dcontext, true /*to_app*/);
+    if (doing_detach)
+        detach_requeue_flush();
 #ifdef HAVE_SIGALTSTACK
     /* Remove our sigstack and restore the app sigstack if it had one.  */
     if (!other_thread) {
@@ -3113,6 +3197,448 @@ sigwait_takes_before(int a, int b)
     return a < b;
 }
 
+/***************************************************************************
+ * The process's held list
+ *
+ * The kernel holds a signal the app blocks (kernel_may_hold_for_app()), except those
+ * DR keeps unblocked in every thread: our suspend signal (ADR 0013), the nudge signal
+ * and the alarms.  A process-wide instance of one of those that comes while every
+ * thread blocks it is pending for the process natively, for any thread's sigtimedwait,
+ * sigpending or unblock.  Our handler cannot take a lock, so the thread that received
+ * it holds it in its own list (process_held, "staged") and goes to dispatch at once,
+ * ending a blocking syscall with our EINTR as for a signal it delivers; there
+ * process_held_move() moves it to the sighand's list.  A thread waiting for it is
+ * kicked: a signal of ours that ends its wait, whose post takes from the list.
+ * Lock order: thread_initexit_lock, then held_lock, then the heap; never held_lock
+ * under sigblocked_lock.
+ */
+
+typedef struct _process_held_t {
+    kernel_siginfo_t info;
+    int sig;
+    int seq;
+    struct _process_held_t *next;
+} process_held_t;
+
+/* In a suspend payload's action mask: a kick, not a suspend. */
+#define KICK_ACTION 0x0b16b16
+/* Moved or handed on per pass, on the stack. */
+#define PROCESS_HELD_CHUNK 16
+
+#if defined(LINUX) && defined(X86) && defined(X64)
+static bool
+process_held_signal(int sig)
+{
+    return sig == SUSPEND_SIGNAL || sig == NUDGESIG_SIGNUM || sig_is_alarm_signal(sig);
+}
+#endif
+
+bool
+signal_is_our_kick(kernel_siginfo_t *siginfo)
+{
+    return is_signal_for_us(siginfo, SUSPEND_SIGNAL) &&
+        ((nudge_arg_t *)siginfo)->nudge_action_mask == KICK_ACTION;
+}
+
+static void
+signal_kick_waiter(thread_id_t tid)
+{
+    kernel_siginfo_t si;
+    if (!create_nudge_signal_payload(&si, KICK_ACTION, NUDGE_IS_SUSPEND, 0, 0))
+        return;
+    si.si_signo = SUSPEND_SIGNAL;
+    /* Once: the caller holds thread_initexit_lock, and a kick is only a hint.  At
+     * RLIMIT_SIGPENDING (EAGAIN) the instance stays in the list, for the waiter's
+     * timeout or next wakeup.
+     */
+    if (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(), tid, SUSPEND_SIGNAL,
+                          &si) != 0)
+        LOG(GLOBAL, LOG_ASYNCH, 1, "kick of thread " TIDFMT " failed\n", tid);
+}
+
+void
+signal_waiter_count(dcontext_t *dcontext, bool begin)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (begin == ostd->sigwait_counted)
+        return;
+    ostd->sigwait_counted = begin;
+    atomic_add_exchange_int(&info->sighand->num_waiters, begin ? 1 : -1);
+}
+
+/* Sends a process-wide instance to a thread of trecs that has sig unblocked, as a new
+ * signal (reroute_to_unmasked_thread()).  The caller holds thread_initexit_lock.
+ */
+static bool
+reroute_in_list(dcontext_t *dcontext, thread_record_t **trecs, int num_threads, int sig,
+                kernel_siginfo_t *siginfo)
+{
+    bool found = false;
+    for (int i = 0; i < num_threads && !found; i++) {
+        if (trecs[i]->dcontext == dcontext)
+            continue;
+        if (IS_CLIENT_THREAD(trecs[i]->dcontext))
+            continue;
+        /* A vfork child's group shares our memory but not our signals: our tgid
+         * would not reach it, and the signal counted as sent would be lost.
+         */
+        if (trecs[i]->dcontext->owning_process != get_process_id())
+            continue;
+        thread_sig_info_t *tgt_info =
+            (thread_sig_info_t *)trecs[i]->dcontext->signal_field;
+        d_r_mutex_lock(&tgt_info->sigblocked_lock);
+        if (!kernel_sigismember(&tgt_info->app_sigblocked, sig)) {
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "rerouting signal %d to thread " TIDFMT " where it is unblocked\n", sig,
+                trecs[i]->id);
+            /* It is simpler to send a new signal to the target thread, rather than
+             * trying to copy this same signal frame over there.
+             */
+            bool sent = false;
+            if (siginfo->si_code == SI_QUEUE) {
+                /* We need SYS_rt_tgsigqueueinfo which is on kernel 2.6.31+.
+                 * If it's not available we have to fall back to SYS_tgkill.
+                 * XXX: We ignore custom values in other siginfo fields for someone
+                 * hackily using the raw syscall (like we do for nudges).
+                 * XXX: This reroute will have different si_code values than the
+                 * original process-wide signal.  We live with the loss of
+                 * transparency.
+                 */
+                sent = thread_signal_queue(get_process_id(), trecs[i]->id, sig,
+                                           siginfo->si_value.sival_ptr);
+            }
+            if (!sent)
+                thread_signal(get_process_id(), trecs[i]->id, sig);
+            /* One process-wide signal goes to one thread: a copy to every unmasked
+             * thread delivers it to the app several times, and a copy that lands on a
+             * thread in its handler is rerouted again.
+             */
+            found = true;
+            RSTATS_INC(num_signals_rerouted);
+        }
+        d_r_mutex_unlock(&tgt_info->sigblocked_lock);
+    }
+    return found;
+}
+
+#if defined(LINUX) && defined(X86) && defined(X64)
+static void
+receive_block(thread_sig_info_t *info);
+static void
+receive_unblock(thread_sig_info_t *info);
+
+static void
+process_held_link(sighand_info_t *sh, process_held_t *p)
+{
+    ASSERT_OWN_MUTEX(true, &sh->held_lock);
+    if (sh->held_tail == NULL || sh->held_tail->seq - p->seq <= 0) {
+        p->next = NULL;
+        if (sh->held_tail == NULL)
+            sh->held = p;
+        else
+            sh->held_tail->next = p;
+        sh->held_tail = p;
+    } else {
+        /* Staged in another thread before one already moved: by seq. */
+        process_held_t **at = &sh->held;
+        while ((*at)->seq - p->seq <= 0)
+            at = &(*at)->next;
+        p->next = *at;
+        *at = p;
+    }
+    sh->held_count[p->sig]++;
+    ATOMIC_INC(int, sh->num_held);
+}
+
+static void
+process_held_unlink(sighand_info_t *sh, process_held_t *prev, process_held_t *p)
+{
+    ASSERT_OWN_MUTEX(true, &sh->held_lock);
+    if (prev == NULL)
+        sh->held = p->next;
+    else
+        prev->next = p->next;
+    if (sh->held_tail == p)
+        sh->held_tail = prev;
+    sh->held_count[p->sig]--;
+    ATOMIC_DEC(int, sh->num_held);
+}
+
+/* After instances went into the list: one that a thread unblocked meanwhile goes to
+ * that thread (its unblock increments threads_unmasked before it takes held_lock, so
+ * it or we see it), and each thread whose sigtimedwait waits for one is kicked.
+ */
+static void
+process_held_notify(dcontext_t *dcontext, bool own_initexit)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    sighand_info_t *sh = info->sighand;
+    thread_record_t **trecs;
+    int num_threads;
+    bool was_linking = false;
+    if (!own_initexit && is_couldbelinking(dcontext)) {
+        was_linking = true;
+        enter_nolinking(dcontext, NULL, false);
+    }
+    if (!own_initexit)
+        d_r_mutex_lock(&thread_initexit_lock);
+    get_list_of_threads(&trecs, &num_threads);
+    bool *kick = global_heap_alloc(num_threads * sizeof(bool) HEAPACCT(ACCT_OTHER));
+    /* Reroutes first, in chunks until none is left to hand on: an instance a reroute
+     * could not take (blocked again meanwhile) goes back to the list before the kicks
+     * are computed, so its waiter is kicked too.
+     */
+    bool progress = true;
+    while (progress) {
+        process_held_t *out[PROCESS_HELD_CHUNK];
+        int num_out = 0;
+        progress = false;
+        d_r_mutex_lock(&sh->held_lock);
+        process_held_t *prev = NULL;
+        for (process_held_t *p = sh->held, *next;
+             p != NULL && num_out < PROCESS_HELD_CHUNK; p = next) {
+            next = p->next;
+            if (atomic_aligned_read_int(&sh->threads_unmasked[p->sig]) > 0) {
+                process_held_unlink(sh, prev, p);
+                out[num_out++] = p;
+            } else
+                prev = p;
+        }
+        d_r_mutex_unlock(&sh->held_lock);
+        for (int k = 0; k < num_out; k++) {
+            if (reroute_in_list(dcontext, trecs, num_threads, out[k]->sig,
+                                &out[k]->info)) {
+                global_heap_free(out[k], sizeof(*out[k]) HEAPACCT(ACCT_OTHER));
+                /* Only a full chunk can leave more; a pass that hands nothing on
+                 * ends the loop, as the rest is blocked everywhere.
+                 */
+                progress = num_out == PROCESS_HELD_CHUNK;
+            } else {
+                /* Blocked again meanwhile: back in the list. */
+                d_r_mutex_lock(&sh->held_lock);
+                process_held_link(sh, out[k]);
+                d_r_mutex_unlock(&sh->held_lock);
+            }
+        }
+    }
+    d_r_mutex_lock(&sh->held_lock);
+    for (int i = 0; i < num_threads; i++) {
+        kick[i] = false;
+        dcontext_t *tdc = trecs[i]->dcontext;
+        if (tdc == dcontext || IS_CLIENT_THREAD(tdc) ||
+            tdc->owning_process != get_process_id())
+            continue;
+        os_thread_data_t *tostd = (os_thread_data_t *)tdc->os_field;
+        if (!tostd->sigwait_set_valid)
+            continue;
+        for (process_held_t *p = sh->held; p != NULL && !kick[i]; p = p->next) {
+            if (kernel_sigismember(&tostd->sigwait_set, p->sig))
+                kick[i] = true;
+        }
+    }
+    d_r_mutex_unlock(&sh->held_lock);
+    for (int i = 0; i < num_threads; i++) {
+        if (kick[i]) {
+            LOG(THREAD, LOG_ASYNCH, 2, "kicking thread " TIDFMT " in sigtimedwait\n",
+                trecs[i]->id);
+            signal_kick_waiter(trecs[i]->id);
+        }
+    }
+    if (!own_initexit)
+        d_r_mutex_unlock(&thread_initexit_lock);
+    if (was_linking)
+        enter_couldbelinking(dcontext, NULL, false);
+    global_heap_free(kick, num_threads * sizeof(bool) HEAPACCT(ACCT_OTHER));
+    global_heap_free(trecs,
+                     num_threads * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
+}
+
+/* Moves this thread's staged instances to the process's list, at a safe point:
+ * dispatch, a syscall's pre, or the thread's exit (own_initexit: the caller holds
+ * thread_initexit_lock).  The entries leave our list inside the accessing_sigpending
+ * window, where a nested 48 is dropped and counted (record_pending_signal()); the
+ * locks are taken outside it.
+ */
+static void
+process_held_move(dcontext_t *dcontext, bool own_initexit)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    sighand_info_t *sh = info->sighand;
+    /* At the exit of a thread already gone there is no handler to keep out. */
+    bool self = dcontext == get_thread_private_dcontext();
+    while (info->num_staged > 0) {
+        process_held_t *nodes[PROCESS_HELD_CHUNK];
+        int want = MIN(info->num_staged, PROCESS_HELD_CHUNK), n = 0;
+        for (int k = 0; k < want; k++)
+            nodes[k] = global_heap_alloc(sizeof(*nodes[k]) HEAPACCT(ACCT_OTHER));
+        if (self) {
+            receive_block(info);
+            info->accessing_sigpending = true;
+            __asm__ __volatile__("" : : : "memory");
+        }
+        for (int sig = 1; sig <= MAX_SIGNUM && n < want; sig++) {
+            sigpending_t *prev = NULL, *p = info->sigpending[sig];
+            while (p != NULL && n < want) {
+                sigpending_t *next = p->next;
+                if (!p->process_held) {
+                    prev = p;
+                    p = next;
+                    continue;
+                }
+                if (prev == NULL)
+                    info->sigpending[sig] = next;
+                else
+                    prev->next = next;
+                if (info->sigpending_tail[sig] == p)
+                    info->sigpending_tail[sig] = prev;
+                if (p->use_sigcontext)
+                    info->num_restart--;
+                nodes[n]->info = p->rt_frame.info;
+                nodes[n]->sig = sig;
+                nodes[n]->seq = p->seq;
+                n++;
+                special_heap_free(info->sigheap, p);
+                info->num_pending--;
+                p = next;
+            }
+            CHECK_PENDING(info, sig);
+        }
+        /* num_staged is a hint: an entry it counted may have been dropped or taken. */
+        info->num_staged = n < want ? 0 : info->num_staged - n;
+        if (self) {
+            __asm__ __volatile__("" : : : "memory");
+            info->accessing_sigpending = false;
+            receive_unblock(info);
+        }
+        for (int k = n; k < want; k++)
+            global_heap_free(nodes[k], sizeof(*nodes[k]) HEAPACCT(ACCT_OTHER));
+        if (n == 0)
+            break;
+        LOG(THREAD, LOG_ASYNCH, 2, "moving %d held process-wide signals\n", n);
+        d_r_mutex_lock(&sh->held_lock);
+        for (int k = 0; k < n; k++)
+            process_held_link(sh, nodes[k]);
+        bool notify = atomic_aligned_read_int(&sh->num_waiters) > 0;
+        for (int k = 0; k < n && !notify; k++) {
+            if (atomic_aligned_read_int(&sh->threads_unmasked[nodes[k]->sig]) > 0)
+                notify = true;
+        }
+        d_r_mutex_unlock(&sh->held_lock);
+        if (notify)
+            process_held_notify(dcontext, own_initexit);
+    }
+}
+#endif
+
+void
+signal_process_held_move(dcontext_t *dcontext)
+{
+#if defined(LINUX) && defined(X86) && defined(X64)
+    process_held_move(dcontext, false);
+#endif
+}
+
+/* For sigtimedwait, after this thread's own list (signal_dr_held_take()): the oldest
+ * instance of the first signal of set in the kernel's order, unless the kernel holds
+ * one it takes first.  Returns its number with its siginfo in *out, or 0.
+ */
+int
+signal_process_held_take(dcontext_t *dcontext, kernel_sigset_t *set,
+                         kernel_siginfo_t *out)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    sighand_info_t *sh = info->sighand;
+    process_held_t *taken = NULL, *taken_prev = NULL;
+    if (atomic_aligned_read_int(&sh->num_held) == 0)
+        return 0;
+    d_r_mutex_lock(&sh->held_lock);
+    for (process_held_t *p = sh->held, *prev = NULL; p != NULL; prev = p, p = p->next) {
+        if (!kernel_sigismember(set, p->sig))
+            continue;
+        if (taken == NULL || sigwait_takes_before(p->sig, taken->sig)) {
+            taken = p;
+            taken_prev = prev;
+        }
+    }
+    kernel_sigset_t kernel_pending;
+    if (taken != NULL &&
+        dynamorio_syscall(SYS_rt_sigpending, 2, &kernel_pending, sizeof(kernel_pending)) ==
+            0) {
+        for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (kernel_sigismember(&kernel_pending, sig) && kernel_sigismember(set, sig) &&
+                sigwait_takes_before(sig, taken->sig)) {
+                taken = NULL;
+                break;
+            }
+        }
+    }
+    int sig = 0;
+    if (taken != NULL) {
+        process_held_unlink(sh, taken_prev, taken);
+        *out = taken->info;
+        sig = taken->sig;
+    }
+    d_r_mutex_unlock(&sh->held_lock);
+    if (taken != NULL)
+        global_heap_free(taken, sizeof(*taken) HEAPACCT(ACCT_OTHER));
+    return sig;
+}
+
+/* After the app unblocked signals in this thread (the caller holds no sigblocked_lock):
+ * the process's instances of them go to this thread, as new signals it now takes.
+ */
+void
+signal_process_held_unblocked(dcontext_t *dcontext)
+{
+#if defined(LINUX) && defined(X86) && defined(X64)
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    sighand_info_t *sh = info->sighand;
+    int n;
+    do {
+        process_held_t *out[PROCESS_HELD_CHUNK];
+        n = 0;
+        if (atomic_aligned_read_int(&sh->num_held) == 0)
+            return;
+        d_r_mutex_lock(&sh->held_lock);
+        process_held_t *prev = NULL;
+        for (process_held_t *p = sh->held, *next; p != NULL && n < PROCESS_HELD_CHUNK;
+             p = next) {
+            next = p->next;
+            if (!kernel_sigismember(&info->app_sigblocked, p->sig)) {
+                process_held_unlink(sh, prev, p);
+                out[n++] = p;
+            } else
+                prev = p;
+        }
+        d_r_mutex_unlock(&sh->held_lock);
+        for (int k = 0; k < n; k++) {
+            kernel_requeue(out[k]->sig, &out[k]->info);
+            global_heap_free(out[k], sizeof(*out[k]) HEAPACCT(ACCT_OTHER));
+        }
+    } while (n == PROCESS_HELD_CHUNK);
+#endif
+}
+
+/* The sighand is freed: on a detach the instances go back to the kernel, for the
+ * process, once the app's mask is back (detach_requeue_flush()); otherwise the process
+ * is exiting.
+ */
+static void
+process_held_free(sighand_info_t *sh)
+{
+    while (sh->held != NULL) {
+        process_held_t *p = sh->held;
+        sh->held = p->next;
+        if (doing_detach)
+            detach_requeue_add(p->sig, &p->info);
+        global_heap_free(p, sizeof(*p) HEAPACCT(ACCT_OTHER));
+    }
+    sh->held_tail = NULL;
+    sh->num_held = 0;
+    memset(sh->held_count, 0, sizeof(sh->held_count));
+}
+
 /* The signals DR holds for the app in this thread, while the app blocks them (see
  * kernel_hold_transition() for how they come to be): sigtimedwait takes one first,
  * being older than any instance of the same signal the kernel holds, unless the
@@ -3167,6 +3693,14 @@ void
 signal_dr_held_pending(dcontext_t *dcontext, kernel_sigset_t *set)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    sighand_info_t *sh = info->sighand;
+    /* The process's held instances too: counts read without the lock, a snapshot. */
+    if (atomic_aligned_read_int(&sh->num_held) > 0) {
+        for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (sh->held_count[sig] > 0 && kernel_sigismember(&info->app_sigblocked, sig))
+                kernel_sigaddset(set, sig);
+        }
+    }
     if (info->num_pending == 0)
         return;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
@@ -3392,6 +3926,7 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
     }
     d_r_mutex_unlock(&info->sigblocked_lock);
     DOLOG(4, LOG_ASYNCH, dump_unmasked(dcontext, __FUNCTION__););
+    signal_process_held_unblocked(dcontext);
     if (!execute_syscall) {
         int status = handle_post_sigprocmask(dcontext, how, app_set, oset, sigsetsize);
         if (status != 0 && error_code != NULL) {
@@ -5685,12 +6220,56 @@ end_syscall_before_entry(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
  * and not yet in the kernel, waits for: natively the wait would take it at once.
  */
 static bool
-sigwait_wants(dcontext_t *dcontext, int sig)
+sigwait_active(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     return ostd->sigwait_set_valid && dcontext->sys_num == SYS_rt_sigtimedwait &&
-        kernel_sigismember(&ostd->sigwait_set, sig) &&
         get_syscall_method() == SYSCALL_METHOD_SYSCALL;
+}
+
+static bool
+sigwait_wants(dcontext_t *dcontext, int sig)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    return sigwait_active(dcontext) && kernel_sigismember(&ostd->sigwait_set, sig);
+}
+
+/* A kick (process_held_notify()) in our handler: ends this thread's sigtimedwait as a
+ * signal of its set would (record_pending_signal()), for its post to take from the
+ * process's list (sigtimedwait_post()).  Outside a wait it is dropped: the instance
+ * stays in the list for the next one.
+ */
+static void
+handle_kick(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    byte *pc = (byte *)SIGCXT_FROM_UCXT(ucxt)->SC_XIP;
+    if (!sigwait_active(dcontext))
+        return;
+    LOG(THREAD, LOG_ASYNCH, 2, "kicked in sigtimedwait\n");
+    ostd->sigwait_kicked = true;
+    if (in_fcache_enter_unchecked(dcontext, pc) ||
+        (get_at_syscall(dcontext) &&
+         is_after_do_syscall_addr(dcontext,
+                                  pc + syscall_instr_length(dr_get_isa_mode(dcontext))))) {
+        end_syscall_before_entry(dcontext, ucxt);
+    } else if (dcontext->signals_pending == 0)
+        dcontext->signals_pending = 1;
+}
+
+/* A blocked signal that is the process's (see process_held_move()): one the kernel
+ * cannot hold, process-wide, not ours, with no thread unmasked for it to reroute to,
+ * and not for this thread's own sigtimedwait.
+ */
+static bool
+process_held_qualifies(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
+                       kernel_siginfo_t *siginfo, byte *pc, byte *xsp)
+{
+    return process_held_signal(sig) && !dcontext->currently_stopped &&
+        atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]) == 0 &&
+        !sigwait_wants(dcontext, sig) && !is_signal_for_us(siginfo, sig) &&
+        signal_is_process_wide(dcontext, siginfo, pc, xsp) &&
+        !signal_is_fault(dcontext, sig, pc, xsp, siginfo);
 }
 #endif
 
@@ -5709,6 +6288,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     bool blocked = false;
     bool handled = false;
     bool reroute = false;
+    bool process_held = false;
     bool from_safe_spot = false;
     bool at_auto_restart_syscall = false;
     int syslen = 0;
@@ -5802,6 +6382,19 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             blocked = false;
             reroute = true;
         }
+#if defined(LINUX) && defined(X86) && defined(X64)
+        else if (process_held_qualifies(dcontext, info, sig, &frame->info, pc, xsp)) {
+            /* The process's: staged here, and moved to its list at dispatch, which we
+             * reach as for a signal we deliver (a blocking syscall ends with our
+             * EINTR and runs again).
+             */
+            LOG(THREAD, LOG_ASYNCH, 2, "process-wide signal %d staged for the process\n",
+                sig);
+            blocked = false;
+            reroute = true;
+            process_held = true;
+        }
+#endif
     }
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
@@ -5822,7 +6415,6 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                  is_after_do_syscall_addr(
                      dcontext, pc + syscall_instr_length(dr_get_isa_mode(dcontext))))) {
                 end_syscall_before_entry(dcontext, ucxt);
-                ostd->sigwait_window_eintr = true;
             } else if (dcontext->signals_pending == 0)
                 dcontext->signals_pending = 1;
         }
@@ -6066,6 +6658,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         frame->pretcode); /* pretcode has same offs for plain */
 #endif
 
+    /* Staged entries only move at a safe point: dispatch. */
+    if (process_held)
+        receive_now = false;
+
     if (receive_now && reroute) {
         /* We can't delay, but we can't have interrupted any DR locks, so we
          * can call this now.
@@ -6239,6 +6835,12 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 
             pending_push_head(info, sig, pend);
             pend->unblocked_at_receipt = !blocked && !reroute;
+            pend->process_held = process_held;
+            pend->seq = 0;
+            if (process_held) {
+                pend->seq = atomic_add_exchange_int(&info->sighand->held_seq, 1);
+                info->num_staged++;
+            }
 
             /* XXX: note that for asynchronous signals we don't need to
              *  bother to record exact machine context, even entire frame,
@@ -6249,8 +6851,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              */
             copy_frame_to_pending(dcontext, sig, frame, access_address);
 
-            /* i#1145: check whether we should auto-restart an interrupted syscall */
-            if (at_auto_restart_syscall) {
+            /* i#1145: check whether we should auto-restart an interrupted syscall.
+             * Not for a staged entry, never delivered here: our EINTR restarts it
+             * (os_restart_interrupted_syscall()).
+             */
+            if (at_auto_restart_syscall && !process_held) {
                 /* Adjust the pending frame to restart the syscall, if applicable */
                 sigframe_rt_t *frame = &(info->sigpending[sig]->rt_frame);
                 sigcontext_t *sc_pend = get_sigcontext_from_rt_frame(frame);
@@ -6287,6 +6892,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 
         if (!blocked && dcontext->signals_pending == 0)
             dcontext->signals_pending = 1;
+#if defined(LINUX) && defined(X86) && defined(X64)
+        /* It ended a blocking syscall (our EINTR, or the kernel's): that syscall runs
+         * again whatever its kind (os_restart_interrupted_syscall()).
+         */
+        if (process_held && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
+            ostd->syscall_eintr_staged = true;
+#endif
     }
     ostd->processing_signal--;
 }
@@ -8497,52 +9109,7 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
     }
     d_r_mutex_lock(&thread_initexit_lock);
     get_list_of_threads(&trecs, &num_threads);
-    for (int i = 0; i < num_threads; i++) {
-        if (trecs[i]->dcontext == dcontext)
-            continue;
-        if (IS_CLIENT_THREAD(trecs[i]->dcontext))
-            continue;
-        /* A vfork child's group shares our memory but not our signals: our tgid
-         * would not reach it, and the signal counted as sent would be lost.
-         */
-        if (trecs[i]->dcontext->owning_process != get_process_id())
-            continue;
-        thread_sig_info_t *tgt_info =
-            (thread_sig_info_t *)trecs[i]->dcontext->signal_field;
-        d_r_mutex_lock(&tgt_info->sigblocked_lock);
-        if (!kernel_sigismember(&tgt_info->app_sigblocked, sig)) {
-            LOG(THREAD, LOG_ASYNCH, 2,
-                "rerouting signal %d to thread " TIDFMT " where it is unblocked\n", sig,
-                trecs[i]->id);
-            /* It is simpler to send a new signal to the target thread, rather than
-             * trying to copy this same signal frame over there.
-             */
-            bool sent = false;
-            if (siginfo->si_code == SI_QUEUE) {
-                /* We need SYS_rt_tgsigqueueinfo which is on kernel 2.6.31+.
-                 * If it's not available we have to fall back to SYS_tgkill.
-                 * XXX: We ignore custom values in other siginfo fields for someone
-                 * hackily using the raw syscall (like we do for nudges).
-                 * XXX: This reroute will have different si_code values than the
-                 * original process-wide signal.  We live with the loss of
-                 * transparency.
-                 */
-                sent = thread_signal_queue(get_process_id(), trecs[i]->id, sig,
-                                           siginfo->si_value.sival_ptr);
-            }
-            if (!sent)
-                thread_signal(get_process_id(), trecs[i]->id, sig);
-            found = true;
-            RSTATS_INC(num_signals_rerouted);
-        }
-        d_r_mutex_unlock(&tgt_info->sigblocked_lock);
-        /* One process-wide signal goes to one thread: a copy to every unmasked thread
-         * delivers it to the app several times, and a copy that lands on a thread in
-         * its handler is rerouted again.
-         */
-        if (found)
-            break;
-    }
+    found = reroute_in_list(dcontext, trecs, num_threads, sig, siginfo);
     d_r_mutex_unlock(&thread_initexit_lock);
     if (was_linking)
         enter_couldbelinking(dcontext, NULL, false);
@@ -8620,6 +9187,8 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     if (get_syscall_method() != SYSCALL_METHOD_SYSCALL || dcontext->sys_was_int ||
         !os_syscall_may_block(dcontext))
         return false;
+    /* A staged instance must not sleep here with us: it is the process's. */
+    process_held_move(dcontext, false);
     bool for_wait = false;
     for (sig = 1; sig <= MAX_SIGNUM && pend == NULL; sig++) {
         if (info->sigpending[sig] != NULL &&
@@ -8637,7 +9206,11 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
             for_wait = true;
         }
     }
-    if (pend == NULL)
+    /* Or a kick for its sigtimedwait: its post takes from the process's list. */
+    if (pend == NULL && ostd->sigwait_kicked && sigwait_active(dcontext)) {
+        for_wait = true;
+        sig = 1;
+    } else if (pend == NULL)
         return false;
     sig--;
     LOG(THREAD, LOG_ASYNCH, 2, "Signal %d pending before syscall %d: ending it\n", sig,
@@ -8651,10 +9224,8 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     mc->xax = (reg_t)-EINTR;
     os_syscall_not_entered(dcontext);
     ostd->syscall_eintr_by_us = true;
-    if (for_wait) {
-        ostd->sigwait_window_eintr = true;
+    if (for_wait)
         return true;
-    }
     /* The handler's frame: with SA_RESTART, back at the syscall (the frame's registers
      * are the mcontext's, adjust_syscall_for_restart()'s are the kernel's). */
     kernel_sigaction_t *act = info->sighand->action[sig];
@@ -8767,6 +9338,9 @@ receive_pending_signal(dcontext_t *dcontext)
     if (info->interrupted != NULL) {
         relink_interrupted_fragment(dcontext, info);
     }
+#if defined(LINUX) && defined(X86) && defined(X64)
+    process_held_move(dcontext, false);
+#endif
     /* grab first pending signal
      * XXX: start with real-time ones?
      */
@@ -8797,6 +9371,7 @@ receive_pending_signal(dcontext_t *dcontext)
      * restart the syscall a handler without SA_RESTART should end with EINTR.
      */
     bool ignored_last = signal_app_delivery_pending(dcontext);
+    bool staged_left = false;
     for (int pass = ignored_last ? 0 : 1; pass < 2; pass++) {
         for (sig = 1; sig <= MAX_SIGNUM; sig++) {
             if (info->sigpending[sig] != NULL) {
@@ -8815,6 +9390,11 @@ receive_pending_signal(dcontext_t *dcontext)
                  */
                 if (!info->sigpending[sig]->unblocked_at_receipt &&
                     kernel_sigismember(&info->app_sigblocked, sig)) {
+                    /* One staged since our move: it moves next time. */
+                    if (info->sigpending[sig]->process_held) {
+                        staged_left = true;
+                        continue;
+                    }
                     if (reroute_to_unmasked_thread(
                             dcontext, &info->sigpending[sig]->rt_frame, sig)) {
                         free_pending_signal(info, sig);
@@ -8860,7 +9440,11 @@ receive_pending_signal(dcontext_t *dcontext)
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
     /* we only clear this on a call to us where we find NO pending signals */
-    if (sig > MAX_SIGNUM) {
+    if (staged_left) {
+        info->num_staged++;
+        if (sig > MAX_SIGNUM)
+            dcontext->signals_pending = 1;
+    } else if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
         dcontext->signals_pending = 0;
     }
@@ -9026,6 +9610,7 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
     /* Make sure we deliver pending signals that are now unblocked.
      */
     check_signals_pending(dcontext, info);
+    signal_process_held_unblocked(dcontext);
 
     /* if we were building a trace, kill it */
     if (is_building_trace(dcontext)) {
@@ -10225,6 +10810,13 @@ handle_suspend_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
 
     if (!is_signal_for_us(siginfo, SUSPEND_SIGNAL))
         return true; /* pass to app */
+
+#if defined(LINUX) && defined(X86) && defined(X64)
+    if (signal_is_our_kick(siginfo)) {
+        handle_kick(dcontext, ucxt);
+        return false;
+    }
+#endif
 
     if (is_sigqueue_supported() && SUSPEND_SIGNAL == NUDGESIG_SIGNUM) {
         nudge_arg_t *arg = (nudge_arg_t *)siginfo;

@@ -342,6 +342,11 @@ typedef struct _sigpending_t {
     bool use_sigcontext;
     /* Was this unblocked at receive time? */
     bool unblocked_at_receipt;
+    /* A process-wide instance every thread blocked, waiting here for the move to the
+     * process list (process_held_move()); seq is its place in the process's order.
+     */
+    bool process_held;
+    int seq;
     struct _sigpending_t *next;
 #if defined(LINUX) && defined(X86)
     /* fpstate is no longer kept inside the frame, and is not always present.
@@ -419,6 +424,20 @@ typedef struct _sighand_info_t {
      * whole process).
      */
     int threads_unmasked[SIGARRAY_SIZE];
+    /* Process-wide instances of the signals the kernel cannot hold for the app (our
+     * suspend signal, the nudge signal, the alarms) that came while every thread
+     * blocked them: pending for the process, as natively, for any thread's
+     * sigtimedwait, sigpending or unblock.  In seq order, under held_lock.
+     */
+    mutex_t held_lock;
+    struct _process_held_t *held;
+    struct _process_held_t *held_tail;
+    int held_count[SIGARRAY_SIZE];
+    volatile int num_held;
+    /* The order of arrival, stamped in our handler. */
+    volatile int held_seq;
+    /* Threads between sigtimedwait_pre() and its post or skip. */
+    volatile int num_waiters;
 } sighand_info_t;
 
 typedef struct _thread_sig_info_t {
@@ -476,6 +495,8 @@ typedef struct _thread_sig_info_t {
     sigpending_t **sigpending_tail;
     /* How many entries have use_sigcontext set */
     int num_restart;
+    /* At least how many entries are process_held (a hint: 0 means none). */
+    int num_staged;
     /* count of pending signals */
     int num_pending;
     /* are the pending still on one special heap unit? */
@@ -705,5 +726,11 @@ notify_signalfd(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
 void
 check_signals_pending(dcontext_t *dcontext, thread_sig_info_t *info);
 #endif
+
+/* After the app unblocked signals in this thread, outside sigblocked_lock: the
+ * process's held instances of them come to it (signal.c).
+ */
+void
+signal_process_held_unblocked(dcontext_t *dcontext);
 
 #endif /* _SIGNAL_PRIVATE_H_ */

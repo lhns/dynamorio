@@ -226,6 +226,11 @@ typedef struct _os_thread_data_t {
      * gets no signal for it (os_restart_interrupted_syscall()).
      */
     bool syscall_eintr_by_us;
+    /* A process-wide instance staged for the process (process_held_move()) ended it:
+     * natively a signal every thread blocks never wakes a syscall, so it runs again
+     * whatever its kind, as with SA_RESTART.
+     */
+    bool syscall_eintr_staged;
     /* Set from that restart until the restarted syscall's post: the start of the
      * first try, and the app's timeout argument replaced by what is left of it.
      */
@@ -239,11 +244,13 @@ typedef struct _os_thread_data_t {
      * (sigtimedwait_post()).
      */
     bool sigwait_info_ours;
-    /* The set of an rt_sigtimedwait between its pre and post, and whether our handler
-     * ended it before it slept for a signal of the set (sigtimedwait_post()).
-     */
+    /* The set of an rt_sigtimedwait between its pre and post (sigtimedwait_post()). */
     bool sigwait_set_valid;
-    bool sigwait_window_eintr;
+    /* A kick (signal_kick_waiter()) ended the wait: its post takes from the process's
+     * held list.  sigwait_counted: counted in the sighand's num_waiters.
+     */
+    bool sigwait_kicked;
+    bool sigwait_counted;
     kernel_sigset_t sigwait_set;
     reg_t sigwait_app_info;
     kernel_siginfo_t sigwait_info;
@@ -514,6 +521,19 @@ void
 signal_dr_held_pending(dcontext_t *dcontext, kernel_sigset_t *set);
 bool
 signal_is_our_suspend(kernel_siginfo_t *siginfo);
+
+bool
+signal_is_our_kick(kernel_siginfo_t *siginfo);
+
+void
+signal_process_held_move(dcontext_t *dcontext);
+
+int
+signal_process_held_take(dcontext_t *dcontext, kernel_sigset_t *set,
+                         kernel_siginfo_t *out);
+
+void
+signal_waiter_count(dcontext_t *dcontext, bool begin);
 
 #ifdef LINUX
 /* Whether a signalfd request is served by our pipe emulation (it has a signal the
