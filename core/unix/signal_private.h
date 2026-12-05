@@ -493,6 +493,11 @@ typedef struct _thread_sig_info_t {
      * updates instead of a mutex.)
      */
     kernel_sigset_t app_sigblocked;
+    /* Set when app_sigblocked came from the parent at clone, as natively: the first
+     * swap to DR must not take it from the kernel, which lacks what we do not block
+     * there for the app.
+     */
+    bool app_mask_inherited;
     /* The signals the kernel ignores for the app that we block in the kernel too, as
      * the app blocks them (kernel_ignored_blocks_sync()).
      */

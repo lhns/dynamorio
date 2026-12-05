@@ -1286,6 +1286,14 @@ signal_thread_inherit(dcontext_t *dcontext, void *clone_record)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int i;
     if (record != NULL) {
+        /* An app thread starts with its parent's mask at the clone (glibc's
+         * pthread_create has everything blocked then).  Not a client thread or a
+         * thread we take over: their records have no app clone (start_blocked).
+         */
+        if (record->start_blocked) {
+            info->app_sigblocked = record->info.app_sigblocked;
+            info->app_mask_inherited = true;
+        }
         LOG(THREAD, LOG_ASYNCH, 1, "continuation pc is " PFX "\n",
             record->continuation_pc);
         dcontext->next_tag = record->continuation_pc;
@@ -2788,7 +2796,12 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
                 ATOMIC_INC(int, info->sighand->threads_unmasked[i]);
         }
         d_r_mutex_lock(&info->sigblocked_lock);
-        unblock_all_signals(&info->app_sigblocked);
+        if (info->app_mask_inherited) {
+            kernel_sigset_t kernel_mask;
+            unblock_all_signals(&kernel_mask);
+            info->app_mask_inherited = false;
+        } else
+            unblock_all_signals(&info->app_sigblocked);
         kernel_sigemptyset(&info->kernel_blocked_for_app);
         kernel_ignored_blocks_sync(info);
         d_r_mutex_unlock(&info->sigblocked_lock);
