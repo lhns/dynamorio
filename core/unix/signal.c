@@ -661,6 +661,106 @@ kernel_mask_keep(thread_sig_info_t *info, kernel_sigset_t *set, kernel_sigset_t 
     }
 }
 
+/* The pending lists (info->sigpending[sig], the head is delivered first) are edited only
+ * through these.  A storm of one real-time signal queues thousands, so nothing may walk
+ * a list per signal: info->sigpending_tail[sig] gives the append in O(1), and
+ * info->num_restart counts the entries with use_sigcontext set, so that the walks that
+ * look for one can be skipped when there is none.
+ */
+#ifdef DEBUG
+static void
+check_pending(thread_sig_info_t *info, int sig)
+{
+    sigpending_t *last = NULL;
+    int restart = 0;
+    for (int s = 1; s <= MAX_SIGNUM; s++) {
+        for (sigpending_t *p = info->sigpending[s]; p != NULL; p = p->next) {
+            if (s == sig)
+                last = p;
+            if (p->use_sigcontext)
+                restart++;
+        }
+    }
+    ASSERT(info->sigpending_tail[sig] == last);
+    ASSERT(info->num_restart == restart);
+}
+#    define CHECK_PENDING(info, sig) check_pending(info, sig)
+#else
+#    define CHECK_PENDING(info, sig) ((void)0)
+#endif
+
+/* A new entry goes in first, as in the (non-real-time) order of delivery. */
+static void
+pending_push_head(thread_sig_info_t *info, int sig, sigpending_t *p)
+{
+    p->use_sigcontext = false;
+    p->next = info->sigpending[sig];
+    if (p->next == NULL)
+        info->sigpending_tail[sig] = p;
+    info->sigpending[sig] = p;
+    CHECK_PENDING(info, sig);
+}
+
+/* Real-time signals are delivered in the order sent: the entry just pushed, with
+ * others behind it, goes last instead.
+ */
+static void
+pending_move_head_to_tail(thread_sig_info_t *info, int sig)
+{
+    sigpending_t *p = info->sigpending[sig];
+    if (p->next == NULL)
+        return;
+    info->sigpending[sig] = p->next;
+    p->next = NULL;
+    info->sigpending_tail[sig]->next = p;
+    info->sigpending_tail[sig] = p;
+    CHECK_PENDING(info, sig);
+}
+
+/* The caller frees the entry and counts it out of info->num_pending. */
+static sigpending_t *
+pending_pop_head(thread_sig_info_t *info, int sig)
+{
+    sigpending_t *p = info->sigpending[sig];
+    info->sigpending[sig] = p->next;
+    if (p->next == NULL)
+        info->sigpending_tail[sig] = NULL;
+    if (p->use_sigcontext)
+        info->num_restart--;
+    CHECK_PENDING(info, sig);
+    return p;
+}
+
+/* For a list of two entries; the caller frees the entry. */
+static sigpending_t *
+pending_pop_second(thread_sig_info_t *info, int sig)
+{
+    sigpending_t *first = info->sigpending[sig];
+    sigpending_t *p = first->next;
+    ASSERT(p->next == NULL);
+    first->next = NULL;
+    info->sigpending_tail[sig] = first;
+    if (p->use_sigcontext)
+        info->num_restart--;
+    CHECK_PENDING(info, sig);
+    return p;
+}
+
+static void
+pending_set_restart(thread_sig_info_t *info, sigpending_t *p, bool restart)
+{
+    if (p->use_sigcontext != restart)
+        info->num_restart += restart ? 1 : -1;
+    p->use_sigcontext = restart;
+}
+
+static void
+free_pending_signal(thread_sig_info_t *info, int sig)
+{
+    special_heap_free(info->sigheap, pending_pop_head(info, sig));
+    info->num_pending--;
+}
+
 /* Puts one instance back in the kernel's queue for this thread, blocked there. */
 static void
 kernel_requeue(int sig, kernel_siginfo_t *si)
@@ -717,8 +817,8 @@ kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
         }
         bool first = true;
         sigpending_t *p;
-        while ((p = info->sigpending[sig]) != NULL) {
-            info->sigpending[sig] = p->next;
+        while (info->sigpending[sig] != NULL) {
+            p = pending_pop_head(info, sig);
             if (sig_is_real_time(sig) || (first && !kernel_has))
                 kernel_requeue(sig, &p->rt_frame.info);
             first = false;
@@ -973,6 +1073,10 @@ signal_thread_init(dcontext_t *dcontext, void *os_data)
         pend_unit_size, IF_X86_ELSE(AVX_ALIGNMENT, 0),
         false /* cannot have any locking */, false /* -x */, true /* persistent */,
         pend_unit_size * DYNAMO_OPTION(max_pending_signals));
+    /* Apart from info, which the clone record copies and must fit in a page. */
+    info->sigpending_tail =
+        HEAP_ARRAY_ALLOC(dcontext, sigpending_t *, SIGARRAY_SIZE, ACCT_OTHER, PROTECTED);
+    memset(info->sigpending_tail, 0, SIGARRAY_SIZE * sizeof(sigpending_t *));
 
 #ifdef HAVE_SIGALTSTACK
     /* set up alternate stack
@@ -1765,12 +1869,13 @@ void
 signal_forget_syscall_restart(dcontext_t *dcontext)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
-    if (info == NULL || info->num_pending == 0)
+    if (info == NULL || info->num_pending == 0 || info->num_restart == 0)
         return;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         for (sigpending_t *p = info->sigpending[sig]; p != NULL; p = p->next)
             p->use_sigcontext = false;
     }
+    info->num_restart = 0;
 }
 
 void
@@ -1816,15 +1921,6 @@ init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc)
     dynamo_thread_init(NULL, mc, &crec, false);
     ASSERT(r == SUCCESS);
     return get_thread_private_dcontext();
-}
-
-static void
-free_pending_signal(thread_sig_info_t *info, int sig)
-{
-    sigpending_t *temp = info->sigpending[sig];
-    info->sigpending[sig] = temp->next;
-    special_heap_free(info->sigheap, temp);
-    info->num_pending--;
 }
 
 /* This is split from os_fork_init() so the new logfiles are available
@@ -2078,8 +2174,10 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     for (i = 1; i <= MAX_SIGNUM; i++) {
         held[i] = info->sigpending[i];
         info->sigpending[i] = NULL;
+        info->sigpending_tail[i] = NULL;
     }
     info->num_pending = 0;
+    info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
         while (held[i] != NULL) {
             sigpending_t *temp = held[i];
@@ -2134,6 +2232,9 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     }
 #endif
     IF_LINUX(signalfd_thread_exit(dcontext, info));
+    HEAP_ARRAY_FREE(dcontext, info->sigpending_tail, sigpending_t *, SIGARRAY_SIZE,
+                    ACCT_OTHER, PROTECTED);
+    info->sigpending_tail = NULL;
     special_heap_exit(info->sigheap);
     DELETE_LOCK(info->sigblocked_lock);
     DELETE_LOCK(info->child_lock);
@@ -3053,11 +3154,8 @@ signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t
         }
     }
     if (taken != 0) {
-        sigpending_t *p = info->sigpending[taken];
-        *out = p->rt_frame.info;
-        info->sigpending[taken] = p->next;
-        special_heap_free(info->sigheap, p);
-        info->num_pending--;
+        *out = info->sigpending[taken]->rt_frame.info;
+        free_pending_signal(info, taken);
     }
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
@@ -6103,14 +6201,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                      * which belongs to the syscall, not to the entry: dropping it
                      * would end that syscall with EINTR.
                      */
-                    sigpending_t *temp = info->sigpending[sig];
-                    if (temp->use_sigcontext) {
-                        temp = temp->next;
-                        info->sigpending[sig]->next = NULL;
+                    if (info->sigpending[sig]->use_sigcontext) {
+                        special_heap_free(info->sigheap, pending_pop_second(info, sig));
+                        info->num_pending--;
                     } else
-                        info->sigpending[sig] = temp->next;
-                    special_heap_free(info->sigheap, temp);
-                    info->num_pending--;
+                        free_pending_signal(info, sig);
                     LOG(THREAD, LOG_ASYNCH, 2, "3rd pending alarm %d => dropping 2nd\n",
                         sig);
                     STATS_INC(num_signals_dropped);
@@ -6142,8 +6237,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 });
             }
 
-            pend->next = info->sigpending[sig];
-            info->sigpending[sig] = pend;
+            pending_push_head(info, sig, pend);
             pend->unblocked_at_receipt = !blocked && !reroute;
 
             /* XXX: note that for asynchronous signals we don't need to
@@ -6172,20 +6266,14 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                      * the restart, which seems reasonable, given the signal in
                      * between.
                      */
-                    info->sigpending[sig]->use_sigcontext = true;
+                    pending_set_restart(info, info->sigpending[sig], true);
                 }
             }
             /* Real-time signals are delivered in the order sent, and delivery takes
              * the head: the new one goes last.
              */
-            if (sig_is_real_time(sig) && pend->next != NULL) {
-                sigpending_t *last = pend->next;
-                while (last->next != NULL)
-                    last = last->next;
-                info->sigpending[sig] = pend->next;
-                pend->next = NULL;
-                last->next = pend;
-            }
+            if (sig_is_real_time(sig))
+                pending_move_head_to_tail(info, sig);
         } else {
             /* For clients, we document that we do not pass to them
              * unless we're prepared to deliver to app.  We would have
@@ -8473,7 +8561,7 @@ static void
 carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
 {
     sigpending_t *to = info->sigpending[sig], *from = NULL;
-    if (to->use_sigcontext)
+    if (to->use_sigcontext || info->num_restart == 0)
         return;
     for (int s = 1; s <= MAX_SIGNUM && from == NULL; s++) {
         for (sigpending_t *p = info->sigpending[s]; p != NULL; p = p->next) {
@@ -8489,7 +8577,7 @@ carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
     /* An ignored signal is dropped without a delivery: the frame stays for the next. */
     if (act != NULL && act->handler == (handler_t)SIG_IGN)
         return;
-    from->use_sigcontext = false;
+    pending_set_restart(info, from, false);
     if (act != NULL && act->handler != (handler_t)SIG_DFL &&
         !TESTANY(SA_RESTART, act->flags))
         return;
@@ -8507,7 +8595,7 @@ carry_syscall_restart(dcontext_t *dcontext, thread_sig_info_t *info, int sig)
     mcontext_to_ucontext(uc, mc);
     sc->SC_XIP = from_sc->SC_XIP;
     sc->SC_RETURN_REG = from_sc->SC_RETURN_REG;
-    to->use_sigcontext = true;
+    pending_set_restart(info, to, true);
 }
 
 #if defined(LINUX) && defined(X86) && defined(X64)
@@ -8576,7 +8664,7 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
         mcontext_to_ucontext(uc, mc);
         sc->SC_XAX = orig_retval_reg;
         sc->SC_XIP = (ptr_uint_t)(after - syslen);
-        pend->use_sigcontext = true;
+        pending_set_restart(info, pend, true);
     }
     return true;
 }
@@ -8674,7 +8762,6 @@ void
 receive_pending_signal(dcontext_t *dcontext)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
-    sigpending_t *temp;
     int sig;
     LOG(THREAD, LOG_ASYNCH, 3, "receive_pending_signal\n");
     if (info->interrupted != NULL) {
@@ -8730,10 +8817,7 @@ receive_pending_signal(dcontext_t *dcontext)
                     kernel_sigismember(&info->app_sigblocked, sig)) {
                     if (reroute_to_unmasked_thread(
                             dcontext, &info->sigpending[sig]->rt_frame, sig)) {
-                        temp = info->sigpending[sig];
-                        info->sigpending[sig] = temp->next;
-                        special_heap_free(info->sigheap, temp);
-                        info->num_pending--;
+                        free_pending_signal(info, sig);
                         continue;
                     }
                     LOG(THREAD, LOG_ASYNCH, 3, "\tsignal %d is blocked!\n", sig);
@@ -8747,10 +8831,7 @@ receive_pending_signal(dcontext_t *dcontext)
                  */
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
-                temp = info->sigpending[sig];
-                info->sigpending[sig] = temp->next;
-                special_heap_free(info->sigheap, temp);
-                info->num_pending--;
+                free_pending_signal(info, sig);
                 /* The thread has left the interrupted syscall: for the handler, or for
                  * where the default action sent it.
                  */
