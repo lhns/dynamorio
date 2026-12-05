@@ -387,6 +387,8 @@ is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 
 static bool
 is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
+static volatile int lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
+    lab_pending_max;
 
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
@@ -754,6 +756,9 @@ d_r_signal_init(void)
 void
 d_r_signal_exit(void)
 {
+    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d\n",
+               lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
+               lab_pending_max);
     DELETE_READWRITE_LOCK(detached_sigact_lock);
     IF_LINUX(signalfd_exit());
     if (init_info.sighand != NULL) {
@@ -5734,6 +5739,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pend = special_heap_alloc(info->sigheap);
             ASSERT(sig > 0 && sig <= MAX_SIGNUM);
             info->num_pending++;
+            if (info->num_pending > lab_pending_max)
+                lab_pending_max = info->num_pending;
             overflow_block(info, sig, ucxt);
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
@@ -6341,7 +6348,11 @@ main_signal_handler_C(byte *xsp)
             LOG(GLOBAL, LOG_ASYNCH, 1,
                 "app's signal %d in thread %d with no dcontext: requeued\n", sig,
                 get_sys_thread_id());
-            dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo);
+            if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) <
+                0)
+                ATOMIC_INC(int, lab_requeue_fail);
+            else
+                ATOMIC_INC(int, lab_requeue_ok);
             return;
 #endif
         } else if (sig == SUSPEND_SIGNAL && dcontext == NULL) {
@@ -8035,7 +8046,9 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
                                            siginfo->si_value.sival_ptr);
             }
             if (!sent)
-                thread_signal(get_process_id(), trecs[i]->id, sig);
+                sent = thread_signal(get_process_id(), trecs[i]->id, sig);
+            if (sig == SUSPEND_SIGNAL)
+                ATOMIC_INC(int, sent ? lab_reroute_ok : lab_reroute_fail);
             found = true;
             RSTATS_INC(num_signals_rerouted);
         }
