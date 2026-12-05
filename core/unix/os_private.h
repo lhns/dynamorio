@@ -234,6 +234,13 @@ typedef struct _os_thread_data_t {
     int restart_param; /* The replaced argument's index plus 1 (0: none). */
     reg_t restart_param_value;
     os_timespec_t restart_timeout;
+    /* An rt_sigtimedwait whose set has our suspend signal writes its siginfo here,
+     * to tell ours from the app's; the app's pointer is put back after
+     * (sigtimedwait_post()).
+     */
+    bool sigwait_info_ours;
+    reg_t sigwait_app_info;
+    kernel_siginfo_t sigwait_info;
 
     /* i#107: If -mangle_app_seg is on, these hold the bases for both SEG_TLS
      * and LIB_SEG_TLS.  If -mangle_app_seg is off, the base for LIB_SEG_TLS
@@ -472,6 +479,14 @@ bool
 signal_app_delivery_pending(dcontext_t *dcontext);
 void
 signal_forget_syscall_restart(dcontext_t *dcontext);
+bool
+signal_is_our_suspend(kernel_siginfo_t *siginfo);
+#if defined(LINUX) && defined(X86) && defined(X64)
+int
+signal_sigwait_take_held(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t *si);
+void
+signal_app_sigpending(dcontext_t *dcontext, kernel_sigset_t *pending);
+#endif
 
 dcontext_t *
 init_thread_with_shared_siginfo(priv_mcontext_t *mc, dcontext_t *takeover_dc);

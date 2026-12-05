@@ -8359,6 +8359,98 @@ receive_pending_signal(dcontext_t *dcontext)
     receive_unblock(info);
 }
 
+#if defined(LINUX) && defined(X86) && defined(X64)
+/* The order in which the kernel takes pending signals (next_signal()): the synchronous
+ * ones first, then the lowest number.  Real-time ones are thus taken after the others,
+ * each in the order sent.
+ */
+static bool
+sigwait_takes_before(int a, int b)
+{
+    const uint sync = (1u << (SIGSEGV - 1)) | (1u << (SIGBUS - 1)) |
+        (1u << (SIGILL - 1)) | (1u << (SIGTRAP - 1)) | (1u << (SIGFPE - 1)) |
+        (1u << (SIGSYS - 1));
+    bool sync_a = a <= 32 && (sync & (1u << (a - 1))) != 0;
+    bool sync_b = b <= 32 && (sync & (1u << (b - 1))) != 0;
+    if (sync_a != sync_b)
+        return sync_a;
+    return a < b;
+}
+
+/* For the app's rt_sigtimedwait on set: a signal of the set that we hold for the app,
+ * which it blocks, is taken off our pending list as the kernel would take it from
+ * its own, and returned with its siginfo in si.  The kernel never sees it, so
+ * without this the wait would miss it.  Returns 0 if we hold none, or if the kernel
+ * has a signal of the set pending that it takes first: then the syscall runs.  A
+ * signal we hold that the app does not block is delivered before any syscall.
+ */
+int
+signal_sigwait_take_held(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t *si)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigset_t kernel_pending;
+    int sig, take = 0;
+    if (info == NULL || info->num_pending == 0)
+        return 0;
+    /* As in receive_pending_signal(): no signal adds to the list while we take. */
+    receive_block(info);
+    info->accessing_sigpending = true;
+    __asm__ __volatile__("" : : : "memory");
+    for (sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (info->sigpending[sig] != NULL && kernel_sigismember(set, sig) &&
+            kernel_sigismember(&info->app_sigblocked, sig) &&
+            (take == 0 || sigwait_takes_before(sig, take)))
+            take = sig;
+    }
+    /* With the asynchronous signals blocked, the kernel lists all it has pending.
+     * One instance of the same signal there came after ours.
+     */
+    if (take != 0 &&
+        dynamorio_syscall(SYS_rt_sigpending, 2, &kernel_pending,
+                          sizeof(kernel_pending)) == 0) {
+        for (sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (kernel_sigismember(&kernel_pending, sig) && kernel_sigismember(set, sig) &&
+                sigwait_takes_before(sig, take)) {
+                take = 0;
+                break;
+            }
+        }
+    }
+    if (take != 0) {
+        LOG(THREAD, LOG_ASYNCH, 2, "sigtimedwait takes held signal %d\n", take);
+        *si = info->sigpending[take]->rt_frame.info;
+        free_pending_signal(info, take);
+    }
+    __asm__ __volatile__("" : : : "memory");
+    info->accessing_sigpending = false;
+    receive_unblock(info);
+    return take;
+}
+
+/* The app's rt_sigpending: what the kernel has pending, and what we hold for the
+ * app, of the signals the app blocks.  The kernel lists only what it blocks itself.
+ */
+void
+signal_app_sigpending(dcontext_t *dcontext, kernel_sigset_t *pending)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    kernel_sigemptyset(pending);
+    receive_block(info);
+    info->accessing_sigpending = true;
+    __asm__ __volatile__("" : : : "memory");
+    dynamorio_syscall(SYS_rt_sigpending, 2, pending, sizeof(*pending));
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (info->sigpending[sig] != NULL)
+            kernel_sigaddset(pending, sig);
+        if (!kernel_sigismember(&info->app_sigblocked, sig))
+            kernel_sigdelset(pending, sig);
+    }
+    __asm__ __volatile__("" : : : "memory");
+    info->accessing_sigpending = false;
+    receive_unblock(info);
+}
+#endif
+
 /* Returns false if should NOT issue syscall. */
 bool
 #ifdef LINUX
@@ -9694,6 +9786,12 @@ is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting)
             return false;
     }
     return true;
+}
+
+bool
+signal_is_our_suspend(kernel_siginfo_t *siginfo)
+{
+    return is_signal_for_us(siginfo, SUSPEND_SIGNAL);
 }
 
 /* Returns whether to pass on to app */

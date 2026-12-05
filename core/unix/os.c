@@ -6884,6 +6884,78 @@ syscall_restart_post(dcontext_t *dcontext)
     }
 }
 
+/* The app's rt_sigtimedwait(set, info, timeout, sigsetsize).  A signal of the set
+ * that we hold for the app is in our list, not the kernel's: it is taken from there
+ * (signal_sigwait_take_held()).  Otherwise the syscall runs.  If the set has our
+ * suspend signal, the kernel can hand the wait one of ours: the syscall writes to our
+ * own siginfo, which sigtimedwait_post() checks.  Glibc's sigwait() passes no
+ * info.  Returns whether to run the syscall.
+ */
+static bool
+sigtimedwait_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    kernel_sigset_t set;
+    kernel_siginfo_t si;
+    void *app_info = (void *)sys_param(dcontext, 1);
+    int sig;
+    /* A wrong size or set is the kernel's to refuse. */
+    if ((size_t)sys_param(dcontext, 3) != sizeof(set) ||
+        !d_r_safe_read((void *)sys_param(dcontext, 0), sizeof(set), &set))
+        return true;
+    sig = signal_sigwait_take_held(dcontext, &set, &si);
+    if (sig != 0) {
+        /* As the kernel: a signal it cannot write out is lost. */
+        if (app_info != NULL && !safe_write_ex(app_info, sizeof(si), &si, NULL))
+            set_failure_return_val(dcontext, EFAULT);
+        else
+            set_success_return_val(dcontext, sig);
+        /* Skipped, the syscall has no post_system_call(): a restart's timeout
+         * argument goes back here.
+         */
+        syscall_restart_post(dcontext);
+        return false;
+    }
+    if (kernel_sigismember(&set, SUSPEND_SIGNAL)) {
+        ostd->sigwait_info_ours = true;
+        ostd->sigwait_app_info = (reg_t)app_info;
+        set_syscall_param(dcontext, 1, (reg_t)&ostd->sigwait_info);
+    }
+    return true;
+}
+
+/* Before post_system_call(), for an rt_sigtimedwait sigtimedwait_pre() gave our
+ * siginfo: the app's argument comes back, with what the kernel wrote.  A suspend of
+ * ours the wait took goes back to this thread, to our handler, and the wait ends
+ * with EINTR for os_restart_interrupted_syscall() to run it again with what is left
+ * of its timeout.  Natively the app never sees our signal.
+ */
+static void
+sigtimedwait_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    void *app_info = (void *)ostd->sigwait_app_info;
+    if (!ostd->sigwait_info_ours)
+        return;
+    ostd->sigwait_info_ours = false;
+    set_syscall_param(dcontext, 1, (reg_t)app_info);
+    if ((ptr_int_t)MCXT_SYSCALL_RES(mc) <= 0)
+        return;
+    if ((int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
+        signal_is_our_suspend(&ostd->sigwait_info)) {
+        LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2,
+            "sigtimedwait took our suspend signal: requeued\n");
+        dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                          get_sys_thread_id(), SUSPEND_SIGNAL, &ostd->sigwait_info);
+        MCXT_SYSCALL_RES(mc) = (reg_t)-EINTR;
+        ostd->syscall_eintr_by_us = true;
+    } else if (app_info != NULL &&
+               !safe_write_ex(app_info, sizeof(ostd->sigwait_info), &ostd->sigwait_info,
+                              NULL))
+        MCXT_SYSCALL_RES(mc) = (reg_t)-EFAULT;
+}
+
 /* From handle_post_system_call() before post_system_call(), while the signal mask the
  * syscall ran with is still in place (ppoll, pselect6, epoll_pwait and sigsuspend set
  * their own): a signal the app gets under it ended the syscall, as natively.
@@ -6892,6 +6964,7 @@ void
 os_syscall_eintr_pre_post(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    sigtimedwait_post(dcontext);
     if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext))
         ostd->syscall_eintr_by_us = false;
 }
@@ -9284,15 +9357,38 @@ pre_system_call(dcontext_t *dcontext)
     case SYS_ssetmask: /* 69 */
 #    endif
 #endif
+#if defined(LINUX) && defined(X86) && defined(X64)
+    case SYS_rt_sigtimedwait: /* 128 */
+        execute_syscall = sigtimedwait_pre(dcontext);
+        break;
+    case SYS_rt_sigpending: { /* 127 */
+        kernel_sigset_t pending;
+        if ((size_t)sys_param(dcontext, 1) > sizeof(pending))
+            break; /* The kernel's EINVAL. */
+        signal_app_sigpending(dcontext, &pending);
+        execute_syscall = false;
+        if (safe_write_ex((void *)sys_param(dcontext, 0), (size_t)sys_param(dcontext, 1),
+                          &pending, NULL))
+            set_success_return_val(dcontext, 0);
+        else
+            set_failure_return_val(dcontext, EFAULT);
+        break;
+    }
+#endif
 #ifdef LINUX
-#    ifdef SYS_rt_sigtimedwait_time64
+#    if defined(SYS_rt_sigtimedwait_time64)
     case SYS_rt_sigtimedwait_time64: /* 421 */
 #    endif
+#    if !(defined(X86) && defined(X64))
     case SYS_rt_sigtimedwait: /* 177 */
+#    endif
     case SYS_rt_sigqueueinfo: /* 178 */
     case SYS_rt_tgsigqueueinfo:
 #endif
-    case IF_MACOS_ELSE(SYS_sigpending, SYS_rt_sigpending): { /* 176 */
+#if !(defined(LINUX) && defined(X86) && defined(X64))
+    case IF_MACOS_ELSE(SYS_sigpending, SYS_rt_sigpending): /* 176 */
+#endif
+    {
         /* XXX i#92: handle all of these syscalls! */
         LOG(THREAD, LOG_ASYNCH | LOG_SYSCALLS, 1,
             "WARNING: unhandled signal system call %d\n", dcontext->sys_num);
