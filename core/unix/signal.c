@@ -388,7 +388,8 @@ is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 static bool
 is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
 static volatile int lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-    lab_pending_max, lab_exit_dropped, lab_rec, lab_hfc, lab_hfd, lab_in;
+    lab_pending_max, lab_exit_dropped, lab_rec, lab_hfc, lab_hfd, lab_in, lab_drop_nested, lab_drop_exiting,
+    lab_drop_accessing;
 
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
@@ -756,9 +757,10 @@ d_r_signal_init(void)
 void
 lab_print_counters(void)
 {
-    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d in=%d rec=%d hfc=%d hfd=%d\n",
+    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d in=%d rec=%d hfc=%d hfd=%d drop nested=%d exiting=%d accessing=%d\n",
                lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-               lab_pending_max, lab_exit_dropped, lab_in, lab_rec, lab_hfc, lab_hfd);
+               lab_pending_max, lab_exit_dropped, lab_in, lab_rec, lab_hfc, lab_hfd, lab_drop_nested,
+               lab_drop_exiting, lab_drop_accessing);
 }
 
 void
@@ -5285,6 +5287,14 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          * XXX i#194/PR 453996: do better.
          */
         STATS_INC(num_signals_dropped);
+        if (sig == SUSPEND_SIGNAL) {
+            if (ostd->processing_signal > 0)
+                ATOMIC_INC(int, lab_drop_nested);
+            else if (dcontext->is_exiting)
+                ATOMIC_INC(int, lab_drop_exiting);
+            else
+                ATOMIC_INC(int, lab_drop_accessing);
+        }
         SYSLOG_INTERNAL_WARNING_ONCE("dropping nested/exit-time signal");
         return;
     }
