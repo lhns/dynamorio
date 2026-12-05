@@ -388,7 +388,7 @@ is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 static bool
 is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
 static volatile int lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-    lab_pending_max, lab_exit_dropped;
+    lab_pending_max, lab_exit_dropped, lab_rec, lab_hfc, lab_hfd, lab_in;
 
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
@@ -756,9 +756,9 @@ d_r_signal_init(void)
 void
 lab_print_counters(void)
 {
-    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d\n",
+    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d in=%d rec=%d hfc=%d hfd=%d\n",
                lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-               lab_pending_max, lab_exit_dropped);
+               lab_pending_max, lab_exit_dropped, lab_in, lab_rec, lab_hfc, lab_hfd);
 }
 
 void
@@ -5237,6 +5237,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (sig == SUSPEND_SIGNAL)
+        ATOMIC_INC(int, lab_rec);
     sigcontext_t *sc = SIGCXT_FROM_UCXT(ucxt);
     /* XXX #1615: we need a full ucontext to store pre-xl8 simd values */
     sigcontext_t sc_orig;
@@ -6184,6 +6186,8 @@ main_signal_handler_C(byte *xsp)
     /* Read the normal arguments from the frame. */
     int sig = frame->sig;
     kernel_siginfo_t *siginfo = frame->pinfo;
+    if (sig == SUSPEND_SIGNAL && !is_signal_for_us(siginfo, SUSPEND_SIGNAL))
+        ATOMIC_INC(int, lab_in);
     kernel_ucontext_t *ucxt = frame->puc;
 #endif /* !X64 */
     sigcontext_t *sc = SIGCXT_FROM_UCXT(ucxt);
@@ -6745,6 +6749,8 @@ execute_handler_from_cache(dcontext_t *dcontext, int sig, sigframe_rt_t *our_fra
                            sigcontext_t *sc_orig, fragment_t *f, byte *access_address)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (sig == SUSPEND_SIGNAL)
+        ATOMIC_INC(int, lab_hfc);
     /* we want to modify the sc in DR's frame */
     kernel_ucontext_t *uc = get_ucontext_from_rt_frame(our_frame);
     sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
@@ -6867,6 +6873,8 @@ static bool
 execute_handler_from_dispatch(dcontext_t *dcontext, int sig)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (sig == SUSPEND_SIGNAL)
+        ATOMIC_INC(int, lab_hfd);
     byte *xsp = get_sigstack_frame_ptr(dcontext, info, sig, NULL);
     sigframe_rt_t *frame = &(info->sigpending[sig]->rt_frame);
     priv_mcontext_t *mcontext = get_mcontext(dcontext);
