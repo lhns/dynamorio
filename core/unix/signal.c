@@ -323,6 +323,9 @@ receive_block(thread_sig_info_t *info);
 static void
 receive_unblock(thread_sig_info_t *info);
 
+static int
+deferred_drain(dcontext_t *dcontext, thread_sig_info_t *info);
+
 static void
 overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
 
@@ -973,6 +976,8 @@ signal_thread_init(dcontext_t *dcontext, void *os_data)
         pend_unit_size, IF_X86_ELSE(AVX_ALIGNMENT, 0),
         false /* cannot have any locking */, false /* -x */, true /* persistent */,
         pend_unit_size * DYNAMO_OPTION(max_pending_signals));
+    info->deferred = HEAP_ARRAY_ALLOC(dcontext, kernel_siginfo_t, DEFERRED_MAX,
+                                      ACCT_OTHER, PROTECTED);
 
 #ifdef HAVE_SIGALTSTACK
     /* set up alternate stack
@@ -2131,6 +2136,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     }
 #endif
     IF_LINUX(signalfd_thread_exit(dcontext, info));
+    HEAP_ARRAY_FREE(dcontext, info->deferred, kernel_siginfo_t, DEFERRED_MAX, ACCT_OTHER,
+                    PROTECTED);
     special_heap_exit(info->sigheap);
     DELETE_LOCK(info->sigblocked_lock);
     DELETE_LOCK(info->child_lock);
@@ -3019,6 +3026,8 @@ signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t
         info->num_pending--;
         taken = sig;
     }
+    if (deferred_drain(dcontext, info) > 0 && dcontext->signals_pending == 0)
+        dcontext->signals_pending = 1;
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
     receive_unblock(info);
@@ -5560,6 +5569,29 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          /* we do want to report a crash in receive_pending_signal() */
          (can_always_delay[sig] ||
           is_sys_kill(dcontext, pc, (byte *)sc->SC_XSP, &frame->info)))) {
+        /* The code interrupted here works on the list and holds every other async
+         * signal in the kernel (receive_block()); it cannot hold this one, so keep it
+         * for deferred_drain(), which adds it to the list before that code lets go of
+         * it.  Only this thread's handler writes here, and only while the list is
+         * held.
+         */
+        if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
+            info->accessing_sigpending && !dcontext->is_exiting) {
+            if (info->num_deferred < DEFERRED_MAX) {
+                info->deferred[info->num_deferred] = frame->info;
+                /* After the entry: deferred_drain() reads the count, then the entry. */
+                __asm__ __volatile__("" : : : "memory");
+                info->num_deferred++;
+                dcontext->signals_pending = 1;
+                LOG(THREAD, LOG_ASYNCH, 2, "signal %d deferred during a receive\n",
+                    sig);
+                return;
+            }
+            /* Full.  Not requeued: it would come straight back to this handler before
+             * the interrupted code can drain.
+             */
+            RSTATS_INC(num_signals_dropped);
+        }
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
@@ -8495,6 +8527,47 @@ receive_block(thread_sig_info_t *info)
     kernel_mask_apply(info);
 }
 
+/* While the list is still held: what record_pending_signal() kept goes to the list's
+ * tail in arrival order, after every older instance and before any newer one, as the
+ * kernel would have queued it.  It is delivered from dispatch like any instance that
+ * came in DR code (its registers are the mcontext's then).  Returns how many.
+ */
+static int
+deferred_drain(dcontext_t *dcontext, thread_sig_info_t *info)
+{
+    int i = 0, n;
+    do {
+        n = *(volatile int *)&info->num_deferred;
+        for (; i < n; i++) {
+            int sig = info->deferred[i].si_signo;
+            sigpending_t *pend = special_heap_alloc(info->sigheap);
+            memset(&pend->rt_frame, 0, sizeof(pend->rt_frame));
+            pend->rt_frame.info = info->deferred[i];
+            pend->rt_frame.uc.uc_sigmask = info->app_sigblocked;
+#if defined(LINUX) && defined(X86)
+            memcpy(&pend->xstate, get_and_initialize_xstate_buffer(dcontext),
+                   signal_frame_extra_size(false));
+            pend->rt_frame.uc.uc_mcontext.fpstate = (kernel_fpstate_t *)&pend->xstate;
+#endif
+            pend->access_address = NULL;
+            pend->use_sigcontext = false;
+            pend->unblocked_at_receipt = false;
+            pend->next = NULL;
+            if (info->sigpending[sig] == NULL)
+                info->sigpending[sig] = pend;
+            else {
+                sigpending_t *last = info->sigpending[sig];
+                while (last->next != NULL)
+                    last = last->next;
+                last->next = pend;
+            }
+            info->num_pending++;
+        }
+        /* One more may have come meanwhile: only reset a count we have drained. */
+    } while (!atomic_compare_exchange_int(&info->num_deferred, n, 0));
+    return n;
+}
+
 /* Undoes receive_block(), and overflow_block() for a signal none of which is pending
  * here any more or once the pending list is half empty.  What the kernel holds for the
  * app stays blocked: the mask is computed (kernel_mask_compute()).
@@ -8661,13 +8734,14 @@ receive_pending_signal(dcontext_t *dcontext)
         if (info->sigpending[sig] != NULL && info->sigpending[sig]->unblocked_at_receipt)
             info->sigpending[sig]->unblocked_at_receipt = false;
     }
+    bool drained = deferred_drain(dcontext, info) > 0;
     /* barrier to prevent compiler from moving the below write above the loop */
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
     /* we only clear this on a call to us where we find NO pending signals */
     if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
-        dcontext->signals_pending = 0;
+        dcontext->signals_pending = drained ? 1 : 0;
     }
     /* Last: a signal held back meanwhile arrives right here and sets signals_pending,
      * which must not be cleared after it.
