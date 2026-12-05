@@ -754,11 +754,16 @@ d_r_signal_init(void)
 }
 
 void
-d_r_signal_exit(void)
+lab_print_counters(void)
 {
     print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d\n",
                lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
                lab_pending_max, lab_exit_dropped);
+}
+
+void
+d_r_signal_exit(void)
+{
     DELETE_READWRITE_LOCK(detached_sigact_lock);
     IF_LINUX(signalfd_exit());
     if (init_info.sighand != NULL) {
