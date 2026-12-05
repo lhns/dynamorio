@@ -1088,7 +1088,7 @@ signal_thread_init(dcontext_t *dcontext, void *os_data)
     info->sigpending_tail =
         HEAP_ARRAY_ALLOC(dcontext, sigpending_t *, SIGARRAY_SIZE, ACCT_OTHER, PROTECTED);
     memset(info->sigpending_tail, 0, SIGARRAY_SIZE * sizeof(sigpending_t *));
-    info->deferred = HEAP_ARRAY_ALLOC(dcontext, kernel_siginfo_t, DEFERRED_MAX,
+    info->deferred = HEAP_ARRAY_ALLOC(dcontext, deferred_signal_t, DEFERRED_MAX,
                                       ACCT_OTHER, PROTECTED);
 
 #ifdef HAVE_SIGALTSTACK
@@ -2324,7 +2324,7 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     HEAP_ARRAY_FREE(dcontext, info->sigpending_tail, sigpending_t *, SIGARRAY_SIZE,
                     ACCT_OTHER, PROTECTED);
     info->sigpending_tail = NULL;
-    HEAP_ARRAY_FREE(dcontext, info->deferred, kernel_siginfo_t, DEFERRED_MAX, ACCT_OTHER,
+    HEAP_ARRAY_FREE(dcontext, info->deferred, deferred_signal_t, DEFERRED_MAX, ACCT_OTHER,
                     PROTECTED);
     special_heap_exit(info->sigheap);
     DELETE_LOCK(info->sigblocked_lock);
@@ -6332,10 +6332,17 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          * it.  Only this thread's handler writes here, and only while the list is
          * held.
          */
+#if defined(LINUX) && defined(X86) && defined(X64)
         if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
             info->accessing_sigpending && !dcontext->is_exiting) {
             if (info->num_deferred < DEFERRED_MAX) {
-                info->deferred[info->num_deferred] = frame->info;
+                deferred_signal_t *d = &info->deferred[info->num_deferred];
+                d->info = frame->info;
+                d->uc_flags = frame->uc.uc_flags;
+                d->cs = sc->cs;
+                d->gs = sc->gs;
+                d->fs = sc->fs;
+                d->ss = sc->__pad0;
                 /* After the entry: deferred_drain() reads the count, then the entry. */
                 __asm__ __volatile__("" : : : "memory");
                 info->num_deferred++;
@@ -6349,6 +6356,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              */
             RSTATS_INC(num_signals_dropped);
         }
+#endif
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
@@ -9312,10 +9320,19 @@ deferred_drain(dcontext_t *dcontext, thread_sig_info_t *info)
     do {
         n = *(volatile int *)&info->num_deferred;
         for (; i < n; i++) {
-            int sig = info->deferred[i].si_signo;
+            deferred_signal_t *d = &info->deferred[i];
+            int sig = d->info.si_signo;
             sigpending_t *pend = special_heap_alloc(info->sigheap);
             memset(&pend->rt_frame, 0, sizeof(pend->rt_frame));
-            pend->rt_frame.info = info->deferred[i];
+            pend->rt_frame.info = d->info;
+#if defined(LINUX) && defined(X86) && defined(X64)
+            /* Not zeros: a zero cs in the frame makes the app's sigreturn fault. */
+            pend->rt_frame.uc.uc_flags = d->uc_flags;
+            pend->rt_frame.uc.uc_mcontext.cs = d->cs;
+            pend->rt_frame.uc.uc_mcontext.gs = d->gs;
+            pend->rt_frame.uc.uc_mcontext.fs = d->fs;
+            pend->rt_frame.uc.uc_mcontext.__pad0 = d->ss;
+#endif
             pend->rt_frame.uc.uc_sigmask = info->app_sigblocked;
 #if defined(LINUX) && defined(X86)
             memcpy(&pend->xstate, get_and_initialize_xstate_buffer(dcontext),
