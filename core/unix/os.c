@@ -6898,6 +6898,7 @@ sigtimedwait_pre(dcontext_t *dcontext, kernel_sigset_t *set)
      */
     ostd->sigwait_set = *set;
     ostd->sigwait_set_valid = true;
+    print_file(STDERR, "LABS tid=%d enters sigtimedwait\n", get_sys_thread_id());
     if (!kernel_sigismember(set, SUSPEND_SIGNAL))
         return;
     ostd->sigwait_info_ours = true;
@@ -6935,6 +6936,8 @@ sigtimedwait_post(dcontext_t *dcontext)
     ostd->sigwait_set_valid = false;
     ostd->sigwait_info_ours = false;
     ostd->sigwait_window_eintr = false;
+    print_file(STDERR, "LABE tid=%d sigtimedwait res=%d window=%d\n", get_sys_thread_id(),
+               (int)MCXT_SYSCALL_RES(mc), window);
     if (ours) {
         app_info = (void *)ostd->sigwait_app_info;
         set_syscall_param(dcontext, 1, (reg_t)app_info);

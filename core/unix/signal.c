@@ -5665,6 +5665,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             reroute = true;
         }
     }
+    if (sig == 48 && frame->info.si_code == -1)
+        print_file(STDERR, "LABR tid=%d pc=%p atsys=%d unchk=%d atdo=%d val=%d appblk=%d blocked=%d reroute=%d\n",
+                   get_sys_thread_id(), pc, get_at_syscall(dcontext),
+                   in_fcache_enter_unchecked(dcontext, pc),
+                   is_after_do_syscall_addr(dcontext, pc + 2),
+                   frame->info.si_value.sival_int,
+                   kernel_sigismember(&info->app_sigblocked, sig), blocked, reroute);
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
         /* No reroute needed so no action needed. */
@@ -5684,6 +5691,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                  is_after_do_syscall_addr(
                      dcontext, pc + syscall_instr_length(dr_get_isa_mode(dcontext))))) {
                 end_syscall_before_entry(dcontext, ucxt);
+                print_file(STDERR, "LABY tid=%d window pc=%p\n", get_sys_thread_id(), pc);
                 ostd->sigwait_window_eintr = true;
             } else if (dcontext->signals_pending == 0)
                 dcontext->signals_pending = 1;
@@ -8492,6 +8500,7 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     os_syscall_not_entered(dcontext);
     ostd->syscall_eintr_by_us = true;
     if (for_wait) {
+        print_file(STDERR, "LABX tid=%d before entry\n", get_sys_thread_id());
         ostd->sigwait_window_eintr = true;
         return true;
     }
