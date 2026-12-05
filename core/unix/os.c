@@ -6866,6 +6866,7 @@ syscall_restart_pre(dcontext_t *dcontext)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     int param, clock;
     ostd->syscall_eintr_by_us = false;
+    ostd->syscall_eintr_staged = false;
     if (ostd->syscall_restarting)
         return; /* The first try's start stays. */
     if (syscall_relative_timeout(dcontext, &param, &clock) != TIMEOUT_NONE)
@@ -7020,11 +7021,17 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     byte insn[2];
     app_pc pc = dcontext->asynch_target - 2;
     int param, clock, kind;
+    bool staged = ostd->syscall_eintr_staged;
     if (!ostd->syscall_eintr_by_us)
         return false;
     ostd->syscall_eintr_by_us = false;
+    ostd->syscall_eintr_staged = false;
+    /* A staged instance restarts any syscall: a socket read with SO_RCVTIMEO then
+     * runs again with its full timeout, which only a storm of such instances, each
+     * blocked in every thread, could stretch.
+     */
     if ((ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR || dcontext->sys_was_int ||
-        !syscall_restart_keeps_timing(dcontext->sys_num) ||
+        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num)) ||
         signal_app_delivery_pending(dcontext))
         return false;
     /* The app's own syscall instruction. */

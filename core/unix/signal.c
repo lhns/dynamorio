@@ -2088,25 +2088,74 @@ get_and_initialize_xstate_buffer(dcontext_t *dcontext)
  * group: a vfork child's record is cleaned up by its parent
  * (cleanup_after_vfork_child_death()), and what the dead child held died with its group.
  */
+static bool
+requeue_to_process(int sig, kernel_siginfo_t *siginfo)
+{
+    /* The kernel takes another thread's si_code >= 0 only from kill(). */
+    if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
+        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
+        /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
+        RSTATS_INC(num_signals_dropped);
+        LOG(GLOBAL, LOG_ASYNCH, 1, "failed to requeue held signal %d\n", sig);
+        return false;
+    }
+    return true;
+}
+
+/* On a detach, what the last thread holds for the process goes back to the kernel
+ * once that thread has the app's mask (signal_thread_exit()): under ours, which keeps
+ * 48 and the alarms unblocked, the kernel would hand it straight back to this thread.
+ * Only the detaching thread, the last one under DR, uses this list.
+ */
+typedef struct _detach_requeue_t {
+    kernel_siginfo_t info;
+    int sig;
+    struct _detach_requeue_t *next;
+} detach_requeue_t;
+static detach_requeue_t *detach_requeue, *detach_requeue_tail;
+
+static void
+detach_requeue_add(int sig, kernel_siginfo_t *siginfo)
+{
+    detach_requeue_t *r = global_heap_alloc(sizeof(*r) HEAPACCT(ACCT_OTHER));
+    r->info = *siginfo;
+    r->sig = sig;
+    r->next = NULL;
+    if (detach_requeue_tail == NULL)
+        detach_requeue = r;
+    else
+        detach_requeue_tail->next = r;
+    detach_requeue_tail = r;
+}
+
+static void
+detach_requeue_flush(void)
+{
+    while (detach_requeue != NULL) {
+        detach_requeue_t *r = detach_requeue;
+        detach_requeue = r->next;
+        requeue_to_process(r->sig, &r->info);
+        global_heap_free(r, sizeof(*r) HEAPACCT(ACCT_OTHER));
+    }
+    detach_requeue_tail = NULL;
+}
+
 static void
 requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
 {
     kernel_siginfo_t *siginfo = &pend->rt_frame.info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
     if (dynamo_exited || dcontext->owning_process != get_process_id() ||
-        is_last_app_thread() ||
+        (is_last_app_thread() && !doing_detach) ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
                                 (byte *)sc->SC_XSP))
         return;
-    /* The kernel takes another thread's si_code >= 0 only from kill(). */
-    if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
-        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
-        /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
-        RSTATS_INC(num_signals_dropped);
-        LOG(THREAD, LOG_ASYNCH, 1, "failed to requeue held signal %d at exit\n", sig);
-        return;
+    if (is_last_app_thread())
+        detach_requeue_add(sig, siginfo);
+    else if (requeue_to_process(sig, siginfo)) {
+        LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n",
+            sig);
     }
-    LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n", sig);
 }
 
 void
@@ -2228,6 +2277,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
      */
     if (!other_thread && doing_detach)
         signal_swap_mask(dcontext, true /*to_app*/);
+    if (doing_detach)
+        detach_requeue_flush();
 #ifdef HAVE_SIGALTSTACK
     /* Remove our sigstack and restore the app sigstack if it had one.  */
     if (!other_thread) {
@@ -3196,9 +3247,13 @@ signal_kick_waiter(thread_id_t tid)
     if (!create_nudge_signal_payload(&si, KICK_ACTION, NUDGE_IS_SUSPEND, 0, 0))
         return;
     si.si_signo = SUSPEND_SIGNAL;
-    while (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(), tid,
-                             SUSPEND_SIGNAL, &si) == -EAGAIN)
-        os_thread_yield();
+    /* Once: the caller holds thread_initexit_lock, and a kick is only a hint.  At
+     * RLIMIT_SIGPENDING (EAGAIN) the instance stays in the list, for the waiter's
+     * timeout or next wakeup.
+     */
+    if (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(), tid, SUSPEND_SIGNAL,
+                          &si) != 0)
+        LOG(GLOBAL, LOG_ASYNCH, 1, "kick of thread " TIDFMT " failed\n", tid);
 }
 
 void
@@ -3330,19 +3385,44 @@ process_held_notify(dcontext_t *dcontext, bool own_initexit)
         d_r_mutex_lock(&thread_initexit_lock);
     get_list_of_threads(&trecs, &num_threads);
     bool *kick = global_heap_alloc(num_threads * sizeof(bool) HEAPACCT(ACCT_OTHER));
-    process_held_t *out[PROCESS_HELD_CHUNK];
-    int num_out = 0;
-    d_r_mutex_lock(&sh->held_lock);
-    process_held_t *prev = NULL;
-    for (process_held_t *p = sh->held, *next; p != NULL && num_out < PROCESS_HELD_CHUNK;
-         p = next) {
-        next = p->next;
-        if (atomic_aligned_read_int(&sh->threads_unmasked[p->sig]) > 0) {
-            process_held_unlink(sh, prev, p);
-            out[num_out++] = p;
-        } else
-            prev = p;
+    /* Reroutes first, in chunks until none is left to hand on: an instance a reroute
+     * could not take (blocked again meanwhile) goes back to the list before the kicks
+     * are computed, so its waiter is kicked too.
+     */
+    bool progress = true;
+    while (progress) {
+        process_held_t *out[PROCESS_HELD_CHUNK];
+        int num_out = 0;
+        progress = false;
+        d_r_mutex_lock(&sh->held_lock);
+        process_held_t *prev = NULL;
+        for (process_held_t *p = sh->held, *next;
+             p != NULL && num_out < PROCESS_HELD_CHUNK; p = next) {
+            next = p->next;
+            if (atomic_aligned_read_int(&sh->threads_unmasked[p->sig]) > 0) {
+                process_held_unlink(sh, prev, p);
+                out[num_out++] = p;
+            } else
+                prev = p;
+        }
+        d_r_mutex_unlock(&sh->held_lock);
+        for (int k = 0; k < num_out; k++) {
+            if (reroute_in_list(dcontext, trecs, num_threads, out[k]->sig,
+                                &out[k]->info)) {
+                global_heap_free(out[k], sizeof(*out[k]) HEAPACCT(ACCT_OTHER));
+                /* Only a full chunk can leave more; a pass that hands nothing on
+                 * ends the loop, as the rest is blocked everywhere.
+                 */
+                progress = num_out == PROCESS_HELD_CHUNK;
+            } else {
+                /* Blocked again meanwhile: back in the list. */
+                d_r_mutex_lock(&sh->held_lock);
+                process_held_link(sh, out[k]);
+                d_r_mutex_unlock(&sh->held_lock);
+            }
+        }
     }
+    d_r_mutex_lock(&sh->held_lock);
     for (int i = 0; i < num_threads; i++) {
         kick[i] = false;
         dcontext_t *tdc = trecs[i]->dcontext;
@@ -3358,16 +3438,6 @@ process_held_notify(dcontext_t *dcontext, bool own_initexit)
         }
     }
     d_r_mutex_unlock(&sh->held_lock);
-    for (int k = 0; k < num_out; k++) {
-        if (reroute_in_list(dcontext, trecs, num_threads, out[k]->sig, &out[k]->info)) {
-            global_heap_free(out[k], sizeof(*out[k]) HEAPACCT(ACCT_OTHER));
-        } else {
-            /* Blocked again meanwhile: back in the list. */
-            d_r_mutex_lock(&sh->held_lock);
-            process_held_link(sh, out[k]);
-            d_r_mutex_unlock(&sh->held_lock);
-        }
-    }
     for (int i = 0; i < num_threads; i++) {
         if (kick[i]) {
             LOG(THREAD, LOG_ASYNCH, 2, "kicking thread " TIDFMT " in sigtimedwait\n",
@@ -3551,7 +3621,8 @@ signal_process_held_unblocked(dcontext_t *dcontext)
 }
 
 /* The sighand is freed: on a detach the instances go back to the kernel, for the
- * process, as the app's mask and handlers are back; otherwise the process is exiting.
+ * process, once the app's mask is back (detach_requeue_flush()); otherwise the process
+ * is exiting.
  */
 static void
 process_held_free(sighand_info_t *sh)
@@ -3559,10 +3630,8 @@ process_held_free(sighand_info_t *sh)
     while (sh->held != NULL) {
         process_held_t *p = sh->held;
         sh->held = p->next;
-        if (doing_detach &&
-            dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), p->sig,
-                              &p->info) != 0)
-            dynamorio_syscall(SYS_kill, 2, get_process_id(), p->sig);
+        if (doing_detach)
+            detach_requeue_add(p->sig, &p->info);
         global_heap_free(p, sizeof(*p) HEAPACCT(ACCT_OTHER));
     }
     sh->held_tail = NULL;
@@ -6823,6 +6892,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 
         if (!blocked && dcontext->signals_pending == 0)
             dcontext->signals_pending = 1;
+#if defined(LINUX) && defined(X86) && defined(X64)
+        /* It ended a blocking syscall (our EINTR, or the kernel's): that syscall runs
+         * again whatever its kind (os_restart_interrupted_syscall()).
+         */
+        if (process_held && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
+            ostd->syscall_eintr_staged = true;
+#endif
     }
     ostd->processing_signal--;
 }

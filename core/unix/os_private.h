@@ -226,6 +226,11 @@ typedef struct _os_thread_data_t {
      * gets no signal for it (os_restart_interrupted_syscall()).
      */
     bool syscall_eintr_by_us;
+    /* A process-wide instance staged for the process (process_held_move()) ended it:
+     * natively a signal every thread blocks never wakes a syscall, so it runs again
+     * whatever its kind, as with SA_RESTART.
+     */
+    bool syscall_eintr_staged;
     /* Set from that restart until the restarted syscall's post: the start of the
      * first try, and the app's timeout argument replaced by what is left of it.
      */
