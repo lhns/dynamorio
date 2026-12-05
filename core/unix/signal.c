@@ -324,6 +324,9 @@ static void
 receive_unblock(thread_sig_info_t *info);
 
 static void
+deferred_requeue(thread_sig_info_t *info);
+
+static void
 overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
 
 static void
@@ -973,6 +976,8 @@ signal_thread_init(dcontext_t *dcontext, void *os_data)
         pend_unit_size, IF_X86_ELSE(AVX_ALIGNMENT, 0),
         false /* cannot have any locking */, false /* -x */, true /* persistent */,
         pend_unit_size * DYNAMO_OPTION(max_pending_signals));
+    info->deferred = HEAP_ARRAY_ALLOC(dcontext, kernel_siginfo_t, DEFERRED_MAX,
+                                      ACCT_OTHER, PROTECTED);
 
 #ifdef HAVE_SIGALTSTACK
     /* set up alternate stack
@@ -2126,6 +2131,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     }
 #endif
     IF_LINUX(signalfd_thread_exit(dcontext, info));
+    HEAP_ARRAY_FREE(dcontext, info->deferred, kernel_siginfo_t, DEFERRED_MAX, ACCT_OTHER,
+                    PROTECTED);
     special_heap_exit(info->sigheap);
     DELETE_LOCK(info->sigblocked_lock);
     DELETE_LOCK(info->child_lock);
@@ -3017,6 +3024,8 @@ signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
     receive_unblock(info);
+    if (info->num_deferred > 0)
+        deferred_requeue(info);
     return taken;
 }
 
@@ -5555,6 +5564,24 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          /* we do want to report a crash in receive_pending_signal() */
          (can_always_delay[sig] ||
           is_sys_kill(dcontext, pc, (byte *)sc->SC_XSP, &frame->info)))) {
+        /* The code interrupted here works on the list and holds every other async
+         * signal in the kernel (receive_block()); it cannot hold this one, so keep it
+         * for deferred_requeue().  Only this thread's handler writes it, and only
+         * while the list is held: no access races with this.
+         */
+        if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
+            info->accessing_sigpending && !dcontext->is_exiting &&
+            info->num_deferred < DEFERRED_MAX) {
+            if (signal_is_process_wide(dcontext, &frame->info, pc, xsp))
+                info->deferred_wide |= 1u << info->num_deferred;
+            info->deferred[info->num_deferred++] = frame->info;
+            /* Sent back at the end of the next receive (or of signal_dr_held_take()),
+             * where no lock is held: the instance is recorded right away there.
+             */
+            dcontext->signals_pending = 1;
+            LOG(THREAD, LOG_ASYNCH, 2, "signal %d deferred during a receive\n", sig);
+            return;
+        }
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
@@ -8483,6 +8510,40 @@ receive_block(thread_sig_info_t *info)
     kernel_mask_apply(info);
 }
 
+/* Once the list is free again, with no lock held: the kernel takes back what
+ * record_pending_signal() kept, in order, and routes it again like a new instance: a
+ * process-wide one to any thread that accepts it, so it is not tied to this one, which
+ * the app may block it in.
+ */
+static void
+deferred_requeue(thread_sig_info_t *info)
+{
+    int i;
+    for (i = 0; i < info->num_deferred; i++) {
+        /* Its delivery can come before the next one is sent: it is recorded as
+         * usual then, since the list is free.
+         */
+        kernel_siginfo_t *si = &info->deferred[i];
+        int res;
+        if ((info->deferred_wide & (1u << i)) != 0) {
+            /* The kernel takes another thread's si_code >= 0 only from kill(). */
+            res = dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(),
+                                    SUSPEND_SIGNAL, si);
+            if (res != 0)
+                res = dynamorio_syscall(SYS_kill, 2, get_process_id(), SUSPEND_SIGNAL);
+        } else {
+            res = dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                                    get_sys_thread_id(), SUSPEND_SIGNAL, si);
+        }
+        if (res != 0) {
+            LOG(GLOBAL, LOG_ASYNCH, 1, "failed to requeue deferred signal %d\n",
+                SUSPEND_SIGNAL);
+        }
+    }
+    info->deferred_wide = 0;
+    info->num_deferred = 0;
+}
+
 /* Undoes receive_block(), and overflow_block() for a signal none of which is pending
  * here any more or once the pending list is half empty.  What the kernel holds for the
  * app stays blocked: the mask is computed (kernel_mask_compute()).
@@ -8661,6 +8722,8 @@ receive_pending_signal(dcontext_t *dcontext)
      * which must not be cleared after it.
      */
     receive_unblock(info);
+    if (info->num_deferred > 0)
+        deferred_requeue(info);
 }
 
 /* Returns false if should NOT issue syscall. */
