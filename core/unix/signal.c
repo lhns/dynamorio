@@ -388,7 +388,7 @@ is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 static bool
 is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
 static volatile int lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-    lab_pending_max;
+    lab_pending_max, lab_exit_dropped;
 
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
@@ -756,9 +756,9 @@ d_r_signal_init(void)
 void
 d_r_signal_exit(void)
 {
-    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d\n",
+    print_file(STDERR, "LABC reroute ok=%d fail=%d requeue ok=%d fail=%d pending_max=%d exit_dropped=%d\n",
                lab_reroute_ok, lab_reroute_fail, lab_requeue_ok, lab_requeue_fail,
-               lab_pending_max);
+               lab_pending_max, lab_exit_dropped);
     DELETE_READWRITE_LOCK(detached_sigact_lock);
     IF_LINUX(signalfd_exit());
     if (init_info.sighand != NULL) {
@@ -1879,6 +1879,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         /* pending queue is per-thread and not shared */
         while (info->sigpending[i] != NULL) {
             sigpending_t *temp = info->sigpending[i];
+            if (i == SUSPEND_SIGNAL)
+                ATOMIC_INC(int, lab_exit_dropped);
             info->sigpending[i] = temp->next;
             special_heap_free(info->sigheap, temp);
         }
@@ -8047,8 +8049,10 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
             }
             if (!sent)
                 sent = thread_signal(get_process_id(), trecs[i]->id, sig);
-            if (sig == SUSPEND_SIGNAL)
-                ATOMIC_INC(int, sent ? lab_reroute_ok : lab_reroute_fail);
+            if (sig == SUSPEND_SIGNAL && sent)
+                ATOMIC_INC(int, lab_reroute_ok);
+            else if (sig == SUSPEND_SIGNAL)
+                ATOMIC_INC(int, lab_reroute_fail);
             found = true;
             RSTATS_INC(num_signals_rerouted);
         }
