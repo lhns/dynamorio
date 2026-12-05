@@ -5338,6 +5338,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             reroute = true;
         }
     }
+    if (sig == 48 || sig == 40) {
+        print_file(STDERR,
+                   "LABR tid=%d sig=%d code=%d val=%d appblk=%d blocked=%d reroute=%d\n",
+                   get_sys_thread_id(), sig, frame->info.si_code,
+                   frame->info.si_value.sival_int,
+                   kernel_sigismember(&info->app_sigblocked, sig), blocked, reroute);
+    }
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
         /* No reroute needed so no action needed. */
@@ -8313,6 +8320,9 @@ receive_pending_signal(dcontext_t *dcontext)
                     kernel_sigismember(&info->app_sigblocked, sig)) {
                     if (reroute_to_unmasked_thread(
                             dcontext, &info->sigpending[sig]->rt_frame, sig)) {
+                        print_file(STDERR, "LABT tid=%d sig=%d val=%d\n",
+                                   get_sys_thread_id(), sig,
+                                   info->sigpending[sig]->rt_frame.info.si_value.sival_int);
                         temp = info->sigpending[sig];
                         info->sigpending[sig] = temp->next;
                         special_heap_free(info->sigheap, temp);
@@ -8432,6 +8442,8 @@ signal_sigwait_take_held(dcontext_t *dcontext, kernel_sigset_t *set, kernel_sigi
     if (take != 0) {
         LOG(THREAD, LOG_ASYNCH, 2, "sigtimedwait takes held signal %d\n", take);
         *si = info->sigpending[take]->rt_frame.info;
+        print_file(STDERR, "LABW tid=%d sig=%d val=%d\n", get_sys_thread_id(), take,
+                   si->si_value.sival_int);
         free_pending_signal(info, take);
     }
     __asm__ __volatile__("" : : : "memory");
