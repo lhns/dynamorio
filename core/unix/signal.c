@@ -5671,13 +5671,18 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
 #if defined(LINUX) && defined(X86) && defined(X64)
         if (sigwait_wants(dcontext, sig)) {
             /* The wait ends before it sleeps, as for an unblocked signal (after
-             * fcache_enter's check here, else at that check or before it, through
-             * signal_interrupt_syscall_before_entry()); its post takes this one from
-             * our list (sigtimedwait_post()).
+             * fcache_enter's check or at the syscall instruction here, else at that
+             * check or before it, through signal_interrupt_syscall_before_entry());
+             * its post takes this one from our list (sigtimedwait_post()).  At the
+             * syscall instruction the wait has not run: while it sleeps the kernel
+             * blocks its set, and it ends with -EINTR, not a restart.
              */
             LOG(THREAD, LOG_ASYNCH, 2,
                 "Blocked signal %d before sigtimedwait entered: ending it\n", sig);
-            if (in_fcache_enter_unchecked(dcontext, pc)) {
+            if (in_fcache_enter_unchecked(dcontext, pc) ||
+                (get_at_syscall(dcontext) &&
+                 is_after_do_syscall_addr(
+                     dcontext, pc + syscall_instr_length(dr_get_isa_mode(dcontext))))) {
                 end_syscall_before_entry(dcontext, ucxt);
                 ostd->sigwait_window_eintr = true;
             } else if (dcontext->signals_pending == 0)
