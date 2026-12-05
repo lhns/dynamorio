@@ -2173,6 +2173,10 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         info->sigpending[i] = NULL;
         info->sigpending_tail[i] = NULL;
     }
+    if (info->lab_rec > 0)
+        print_file(STDERR, "LABZ tid=%d max=%d rec=%d del=%d left=%d ms=%d\n",
+                   get_sys_thread_id(), info->lab_max, info->lab_rec, info->lab_del,
+                   info->num_pending, (int)(query_time_millis() - info->lab_t0));
     info->num_pending = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
@@ -6213,6 +6217,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pend = special_heap_alloc(info->sigheap);
             ASSERT(sig > 0 && sig <= MAX_SIGNUM);
             info->num_pending++;
+            if (info->lab_rec++ == 0)
+                info->lab_t0 = query_time_millis();
+            if (info->num_pending > info->lab_max) {
+                info->lab_max = info->num_pending;
+                if ((info->lab_max & 4095) == 0)
+                    print_file(STDERR, "LABQ tid=%d pending=%d t=%d rec=%d del=%d\n",
+                               get_sys_thread_id(), info->lab_max,
+                               (int)(query_time_millis() - info->lab_t0), info->lab_rec,
+                               info->lab_del);
+            }
             overflow_block(info, sig, ucxt);
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
@@ -8823,6 +8837,7 @@ receive_pending_signal(dcontext_t *dcontext)
                  */
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
+                info->lab_del++;
                 free_pending_signal(info, sig);
                 /* The thread has left the interrupted syscall: for the handler, or for
                  * where the default action sent it.

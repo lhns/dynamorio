@@ -478,6 +478,7 @@ typedef struct _thread_sig_info_t {
     int num_restart;
     /* count of pending signals */
     int num_pending;
+    int lab_max, lab_rec, lab_del; uint64 lab_t0;
     /* are the pending still on one special heap unit? */
     bool multiple_pending_units;
     /* Set by another thread's close of a signalfd of ours (sigfd_pipe_free()): what the
