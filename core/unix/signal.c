@@ -6359,6 +6359,9 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 /* After the entry: deferred_drain() reads the count, then the entry. */
                 __asm__ __volatile__("" : : : "memory");
                 info->num_deferred++;
+                info->lab_def++;
+                if (info->num_deferred > info->lab_maxdef)
+                    info->lab_maxdef = info->num_deferred;
                 dcontext->signals_pending = 1;
                 LOG(THREAD, LOG_ASYNCH, 2, "signal %d deferred during a receive\n",
                     sig);
@@ -6368,8 +6371,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              * the interrupted code can drain.
              */
             RSTATS_INC(num_signals_dropped);
+            info->lab_ovf++;
         }
 #endif
+        if (sig == SUSPEND_SIGNAL)
+            info->lab_drop++;
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
