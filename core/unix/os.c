@@ -6893,6 +6893,11 @@ static void
 sigtimedwait_pre(dcontext_t *dcontext, kernel_sigset_t *set)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    /* For a signal of the set that comes before the syscall sleeps
+     * (record_pending_signal()).
+     */
+    ostd->sigwait_set = *set;
+    ostd->sigwait_set_valid = true;
     if (!kernel_sigismember(set, SUSPEND_SIGNAL))
         return;
     ostd->sigwait_info_ours = true;
@@ -6911,12 +6916,34 @@ sigtimedwait_post(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     priv_mcontext_t *mc = get_mcontext(dcontext);
-    void *app_info = (void *)ostd->sigwait_app_info;
-    if (!ostd->sigwait_info_ours)
+    void *app_info = (void *)sys_param(dcontext, 1);
+    bool ours = ostd->sigwait_info_ours, window = ostd->sigwait_window_eintr;
+    if (!ostd->sigwait_set_valid)
         return;
+    ostd->sigwait_set_valid = false;
     ostd->sigwait_info_ours = false;
-    set_syscall_param(dcontext, 1, (reg_t)app_info);
-    if ((ptr_int_t)MCXT_SYSCALL_RES(mc) <= 0)
+    ostd->sigwait_window_eintr = false;
+    if (ours) {
+        app_info = (void *)ostd->sigwait_app_info;
+        set_syscall_param(dcontext, 1, (reg_t)app_info);
+    }
+    if (window && (ptr_int_t)MCXT_SYSCALL_RES(mc) == -EINTR) {
+        /* Our EINTR before the wait slept, for a signal of its set our handler put
+         * in our list: natively the wait takes it, pending at entry.  Otherwise the
+         * wait runs again with what is left of its timeout.
+         */
+        kernel_siginfo_t si;
+        int sig = signal_dr_held_take(dcontext, &ostd->sigwait_set, &si);
+        if (sig != 0) {
+            ostd->syscall_eintr_by_us = false;
+            if (app_info == NULL || safe_write_ex(app_info, sizeof(si), &si, NULL))
+                MCXT_SYSCALL_RES(mc) = (reg_t)sig;
+            else
+                MCXT_SYSCALL_RES(mc) = (reg_t)-EFAULT;
+        }
+        return;
+    }
+    if (!ours || (ptr_int_t)MCXT_SYSCALL_RES(mc) <= 0)
         return;
     if ((int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
         signal_is_our_suspend(&ostd->sigwait_info)) {
