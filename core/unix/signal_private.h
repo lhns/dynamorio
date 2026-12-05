@@ -337,6 +337,16 @@ typedef struct rt_sigframe {
 /* App signals kept per thread while a receive works on the pending list. */
 #define DEFERRED_MAX 32
 
+/* One of them: its siginfo and what of its frame the mcontext does not give at
+ * delivery, as for any signal that came in DR code: the ucontext flags and the segment
+ * selectors, which the app's sigreturn hands back to the kernel (x86-64 only).
+ */
+typedef struct _deferred_signal_t {
+    kernel_siginfo_t info;
+    unsigned long uc_flags;
+    unsigned short cs, gs, fs, ss;
+} deferred_signal_t;
+
 typedef struct _sigpending_t {
     sigframe_rt_t rt_frame;
     /* i#182/PR 449996: we provide the faulting access address for SIGSEGV, etc. */
@@ -495,7 +505,7 @@ typedef struct _thread_sig_info_t {
      * let go (deferred_drain()).  Allocated apart: the clone record holds a copy of
      * this struct and must fit in a page.
      */
-    kernel_siginfo_t *deferred;
+    deferred_signal_t *deferred;
     int num_deferred;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
