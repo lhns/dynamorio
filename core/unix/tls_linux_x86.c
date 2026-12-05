@@ -597,6 +597,8 @@ tls_thread_preinit(void)
      */
     if (safe_read_tls_magic() == TLS_MAGIC_INVALID) {
         os_local_state_t *tls = (os_local_state_t *)safe_read_tls_self();
+        print_file(STDERR, "LABA tid=%d tls=%p dc=%p\n", get_sys_thread_id(), tls,
+                   tls == NULL ? NULL : tls->state.spill_space.dcontext);
         if (tls != NULL &&
             tls->state.spill_space.dcontext->owning_thread == get_sys_thread_id())
             return true;
