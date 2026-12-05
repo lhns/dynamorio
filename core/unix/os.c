@@ -6884,6 +6884,32 @@ syscall_restart_post(dcontext_t *dcontext)
     }
 }
 
+
+/* lab only: a silent event ring, dumped when an app sigtimedwait times out. */
+typedef struct { int kind, tid, a, b, c, d; } labev_t;
+static labev_t labring[256];
+static volatile int labidx;
+void
+d_r_labev(int kind, int a, int b, int c, int d)
+{
+    int i = atomic_add_exchange_int(&labidx, 1) & 255;
+    labring[i].kind = kind;
+    labring[i].tid = (int)get_sys_thread_id();
+    labring[i].a = a;
+    labring[i].b = b;
+    labring[i].c = c;
+    labring[i].d = d;
+}
+static void
+labdump(void)
+{
+    int end = labidx;
+    for (int k = end - 256 < 0 ? 0 : end - 256; k < end; k++) {
+        labev_t *e = &labring[k & 255];
+        print_file(STDERR, "LABE %d %c tid=%d a=%d b=%d c=%d d=%d\n", k, e->kind, e->tid,
+                   e->a, e->b, e->c, e->d);
+    }
+}
 /* From pre_system_call(), for an rt_sigtimedwait DR's list had nothing for: if its set
  * has our suspend signal, the kernel can hand the wait one of ours.  The syscall then
  * writes to our own siginfo, which sigtimedwait_post() checks.  Glibc's sigwait()
@@ -6930,6 +6956,10 @@ sigtimedwait_post(dcontext_t *dcontext)
     priv_mcontext_t *mc = get_mcontext(dcontext);
     void *app_info = (void *)sys_param(dcontext, 1);
     bool ours = ostd->sigwait_info_ours, window = ostd->sigwait_window_eintr;
+    d_r_labev('Q', (int)MCXT_SYSCALL_RES(mc), (int)ostd->sigwait_set_valid,
+          (int)ours * 2 + (int)window, (int)ostd->syscall_eintr_by_us);
+    if ((int)MCXT_SYSCALL_RES(mc) == -EAGAIN)
+        labdump();
     if (!ostd->sigwait_set_valid)
         return;
     ostd->sigwait_set_valid = false;
@@ -9430,6 +9460,7 @@ pre_system_call(dcontext_t *dcontext)
             sigtimedwait_pre(dcontext, &set);
 #    endif
             int sig = signal_dr_held_take(dcontext, &set, &si);
+            d_r_labev('P', sig, sig != 0 ? si.si_value.sival_int : -1, 0, 0);
             if (sig != 0) {
                 execute_syscall = false;
 #    if defined(X86) && defined(X64)

@@ -623,4 +623,7 @@ bool
 rseq_is_registered_for_current_thread(void);
 #endif
 
+void
+d_r_labev(int kind, int a, int b, int c, int d); /* lab only */
+
 #endif /* _OS_PRIVATE_H_ */

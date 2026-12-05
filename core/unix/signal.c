@@ -5705,6 +5705,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
         /* No reroute needed so no action needed. */
+        {
+            d_r_labev('H', sig, frame->info.si_value.sival_int,
+                  (int)sigwait_wants(dcontext, sig) * 2 + (int)get_at_syscall(dcontext),
+                  (int)dcontext->sys_num);
+        }
 #if defined(LINUX) && defined(X86) && defined(X64)
         if (sigwait_wants(dcontext, sig)) {
             /* The wait ends before it sleeps, as for an unblocked signal (after
