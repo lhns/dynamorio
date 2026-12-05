@@ -7481,6 +7481,27 @@ execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
         }
         if (default_action[sig] == DEFAULT_IGNORE)
             return;
+        {
+            app_pc lb = get_dynamorio_dll_start(), le = get_dynamorio_dll_end();
+            reg_t *sp = (reg_t *)sc->SC_XSP;
+            print_file(STDERR,
+                       "LABSEG tid=%d sig=%d code=%d pc=%p (dr+%lx) addr=%p xsp=%p dc=%p "
+                       "started=%d\n",
+                       get_sys_thread_id(), sig, our_frame->info.si_code,
+                       (void *)sc->SC_XIP,
+                       (ulong)((app_pc)sc->SC_XIP - lb), our_frame->info.si_addr,
+                       sp, get_thread_private_dcontext(), dynamo_started);
+            for (int i = 0, n = 0; i < 512 && n < 16; i++) {
+                reg_t v;
+                if (!d_r_safe_read(sp + i, sizeof(v), &v))
+                    break;
+                if ((app_pc)v >= lb && (app_pc)v < le) {
+                    print_file(STDERR, "LABSEG   [sp+%d] dr+%lx\n", i * 8,
+                               (ulong)((app_pc)v - lb));
+                    n++;
+                }
+            }
+        }
         report_unhandleable_signal_and_exit(sig, "default action in native thread");
         ASSERT_NOT_REACHED();
         return;
