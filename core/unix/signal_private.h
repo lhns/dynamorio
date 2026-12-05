@@ -470,6 +470,12 @@ typedef struct _thread_sig_info_t {
     /* rest of app state */
     stack_t app_sigstack;
     sigpending_t *sigpending[SIGARRAY_SIZE];
+    /* The last entry of each list, NULL if empty: separately allocated, as this struct
+     * is copied into the clone record.  Only the pending helpers in signal.c edit lists.
+     */
+    sigpending_t **sigpending_tail;
+    /* How many entries have use_sigcontext set */
+    int num_restart;
     /* count of pending signals */
     int num_pending;
     /* are the pending still on one special heap unit? */
