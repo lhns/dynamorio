@@ -6348,6 +6348,9 @@ main_signal_handler_C(byte *xsp)
             /* We sent SUSPEND_SIGNAL to a thread we don't control (no
              * dcontext), which means we want to take over.
              */
+            print_file(STDERR, "LABK tid=%d code=%d errno=%d pid=%d started=%d\n",
+                       get_sys_thread_id(), siginfo->si_code, siginfo->si_errno,
+                       siginfo->si_pid, dynamo_started);
             ASSERT(!doing_detach);
             if (!sig_take_over(ucxt))
                 return;
