@@ -390,6 +390,63 @@ is_sys_kill(dcontext_t *dcontext, byte *pc, byte *xsp, kernel_siginfo_t *info);
 static bool
 is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting);
 
+static volatile int labc[15];
+#define LABC(i) atomic_add_exchange_int(&labc[i], 1)
+#define LC_REC 0
+#define LC_DNEST 1
+#define LC_DEXIT 2
+#define LC_DACC 3
+#define LC_XRQ 4
+#define LC_XRQFAIL 5
+#define LC_XSKIP 6
+#define LC_STAGED 7
+#define LC_MOVED 8
+#define LC_RROK 9
+#define LC_RRBACK 10
+#define LC_KICK 11
+#define LC_TAKE 12
+#define LC_UNBL 13
+
+#define HELD_NUM 0
+#define LC_ALARM3 14
+void
+d_r_labc_print(void)
+{
+    thread_record_t **trecs;
+    int num, pend = 0, staged = 0;
+    d_r_mutex_lock(&thread_initexit_lock);
+    get_list_of_threads(&trecs, &num);
+    for (int i = 0; i < num; i++) {
+        thread_sig_info_t *ti = (thread_sig_info_t *)trecs[i]->dcontext->signal_field;
+        for (sigpending_t *p = ti->sigpending[SUSPEND_SIGNAL]; p != NULL; p = p->next) {
+            pend++;
+        }
+    }
+    d_r_mutex_unlock(&thread_initexit_lock);
+    global_heap_free(trecs, num * sizeof(thread_record_t *) HEAPACCT(ACCT_THREAD_MGT));
+    char buf[2048];
+    int sigq = -1;
+    file_t f = os_open("/proc/self/status", OS_OPEN_READ);
+    if (f != INVALID_FILE) {
+        ssize_t r = os_read(f, buf, sizeof(buf) - 1);
+        os_close(f);
+        if (r > 0) {
+            buf[r] = 0;
+            char *q = strstr(buf, "SigQ:");
+            if (q != NULL) {
+                q += 5;
+                while (*q == ' ' || *q == '	')
+                    q++;
+                for (sigq = 0; *q >= '0' && *q <= '9'; q++)
+                    sigq = sigq * 10 + (*q - '0');
+            }
+        }
+    }
+    print_file(STDERR, "LABC rec=%d dnest=%d dexit=%d dacc=%d xrq=%d xrqfail=%d xskip=%d staged=%d moved=%d rrok=%d rrback=%d kick=%d take=%d unbl=%d alarm3=%d pend48=%d held=%d sigq=%d\n", labc[0], labc[1], labc[2], labc[3], labc[4], labc[5], labc[6], labc[7], labc[8], labc[9], labc[10], labc[11], labc[12], labc[13], labc[14], pend,
+               HELD_NUM, sigq);
+    (void)staged;
+}
+
 int
 sigaction_syscall(int sig, kernel_sigaction_t *act, kernel_sigaction_t *oact)
 {
@@ -2074,17 +2131,25 @@ requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
     if (dynamo_exited || dcontext->owning_process != get_process_id() ||
         is_last_app_thread() ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
+    if (sig == SUSPEND_SIGNAL && (dynamo_exited || dcontext->owning_process != get_process_id() ||
+        is_last_app_thread() ||
+        !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP, (byte *)sc->SC_XSP)))
+        LABC(LC_XSKIP);
                                 (byte *)sc->SC_XSP))
         return;
     /* The kernel takes another thread's si_code >= 0 only from kill(). */
     if (dynamorio_syscall(SYS_rt_sigqueueinfo, 3, get_process_id(), sig, siginfo) != 0 &&
         dynamorio_syscall(SYS_kill, 2, get_process_id(), sig) != 0) {
         /* EAGAIN at RLIMIT_SIGPENDING: lost, as before. */
+        if (sig == SUSPEND_SIGNAL)
+            LABC(LC_XRQFAIL);
         RSTATS_INC(num_signals_dropped);
         LOG(THREAD, LOG_ASYNCH, 1, "failed to requeue held signal %d at exit\n", sig);
         return;
     }
     LOG(THREAD, LOG_ASYNCH, 2, "requeued held signal %d to the process at exit\n", sig);
+    if (sig == SUSPEND_SIGNAL)
+        LABC(LC_XRQ);
 }
 
 void
@@ -5706,6 +5771,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     byte *pc = (byte *)sc->SC_XIP;
     byte *xsp = (byte *)sc->SC_XSP;
     bool receive_now = false;
+    if (sig == SUSPEND_SIGNAL && !is_signal_for_us(&frame->info, SUSPEND_SIGNAL))
+        LABC(LC_REC);
     bool blocked = false;
     bool handled = false;
     bool reroute = false;
@@ -5745,6 +5812,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          * prepending to the pending list we just drop this signal.
          * XXX i#194/PR 453996: do better.
          */
+        if (sig == SUSPEND_SIGNAL)
+            LABC(ostd->processing_signal > 0 ? LC_DNEST : dcontext->is_exiting ? LC_DEXIT : LC_DACC);
         STATS_INC(num_signals_dropped);
         SYSLOG_INTERNAL_WARNING_ONCE("dropping nested/exit-time signal");
         return;
@@ -6208,6 +6277,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                         free_pending_signal(info, sig);
                     LOG(THREAD, LOG_ASYNCH, 2, "3rd pending alarm %d => dropping 2nd\n",
                         sig);
+                    LABC(LC_ALARM3);
                     STATS_INC(num_signals_dropped);
                     SYSLOG_INTERNAL_WARNING_ONCE("dropping 3rd pending alarm signal");
                 }
