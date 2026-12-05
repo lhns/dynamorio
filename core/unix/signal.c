@@ -6524,7 +6524,10 @@ main_signal_handler_C(byte *xsp)
      * that could have been interrupted
      * e.g., synchronize_dynamic_options grabs the stats_lock!
      */
-    if (sig == SUSPEND_SIGNAL) {
+    /* Only our own: the app's 48 can reach a thread in our clone window, whose segment
+     * (a copy of the parent's, magic invalid) must not be reset; it is requeued below.
+     */
+    if (sig == SUSPEND_SIGNAL && is_signal_for_us(siginfo, SUSPEND_SIGNAL)) {
         if (proc_get_vendor() == VENDOR_AMD) {
             /* i#3356: Work around an AMD processor bug where it does not clear the
              * hidden gs base when the gs selector is written.  Pre-4.7 Linux kernels
