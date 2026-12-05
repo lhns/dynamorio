@@ -8414,6 +8414,11 @@ reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
             continue;
         if (IS_CLIENT_THREAD(trecs[i]->dcontext))
             continue;
+        /* A vfork child's group shares our memory but not our signals: our tgid
+         * would not reach it, and the signal counted as sent would be lost.
+         */
+        if (trecs[i]->dcontext->owning_process != get_process_id())
+            continue;
         thread_sig_info_t *tgt_info =
             (thread_sig_info_t *)trecs[i]->dcontext->signal_field;
         d_r_mutex_lock(&tgt_info->sigblocked_lock);
