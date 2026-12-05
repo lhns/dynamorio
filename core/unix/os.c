@@ -6893,6 +6893,11 @@ static void
 sigtimedwait_pre(dcontext_t *dcontext, kernel_sigset_t *set)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    /* Counted before the take from the process's list, so that a thread moving an
+     * instance there either sees this wait or the take sees the instance
+     * (process_held_notify()).
+     */
+    signal_waiter_count(dcontext, true);
     /* For a signal of the set that comes before the syscall sleeps
      * (record_pending_signal()).
      */
@@ -6914,14 +6919,17 @@ sigtimedwait_skip(dcontext_t *dcontext)
         set_syscall_param(dcontext, 1, (reg_t)ostd->sigwait_app_info);
     ostd->sigwait_set_valid = false;
     ostd->sigwait_info_ours = false;
-    ostd->sigwait_window_eintr = false;
+    ostd->sigwait_kicked = false;
+    signal_waiter_count(dcontext, false);
 }
 
 /* Before post_system_call(), for an rt_sigtimedwait sigtimedwait_pre() gave our
  * siginfo: the app's argument comes back, with what the kernel wrote.  A suspend of
  * ours the wait took goes back to this thread, to our handler, and the wait ends
  * with EINTR for os_restart_interrupted_syscall() to run it again with what is left
- * of its timeout.  Natively the app never sees our signal.
+ * of its timeout.  Natively the app never sees our signal.  A kick (the kernel hands
+ * it to a wait whose set has our signal; our handler ends any other) takes from the
+ * process's held list, or runs the wait again.
  */
 static void
 sigtimedwait_post(dcontext_t *dcontext)
@@ -6929,36 +6937,51 @@ sigtimedwait_post(dcontext_t *dcontext)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     priv_mcontext_t *mc = get_mcontext(dcontext);
     void *app_info = (void *)sys_param(dcontext, 1);
-    bool ours = ostd->sigwait_info_ours, window = ostd->sigwait_window_eintr;
+    bool ours = ostd->sigwait_info_ours;
+    bool kicked = ostd->sigwait_kicked;
     if (!ostd->sigwait_set_valid)
         return;
     ostd->sigwait_set_valid = false;
     ostd->sigwait_info_ours = false;
-    ostd->sigwait_window_eintr = false;
+    ostd->sigwait_kicked = false;
+    signal_waiter_count(dcontext, false);
     if (ours) {
         app_info = (void *)ostd->sigwait_app_info;
         set_syscall_param(dcontext, 1, (reg_t)app_info);
     }
-    if (window && (ptr_int_t)MCXT_SYSCALL_RES(mc) == -EINTR) {
+    if (ours && (int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
+        signal_is_our_kick(&ostd->sigwait_info)) {
+        kicked = true;
+        MCXT_SYSCALL_RES(mc) = (reg_t)-EINTR;
+        ostd->syscall_eintr_by_us = true;
+    }
+    ptr_int_t res = (ptr_int_t)MCXT_SYSCALL_RES(mc);
+    if (res == -EINTR || (kicked && res == -EAGAIN)) {
         /* Our EINTR before the wait slept, for a signal of its set our handler put
-         * in our list: natively the wait takes it, pending at entry.  Otherwise the
-         * wait runs again with what is left of its timeout.
+         * in our list, or a kick: natively the wait takes it, pending at entry.
+         * Or the kernel's: a process-wide signal we keep unblocked (48, the alarms)
+         * woke this wait and another thread's handler dequeued it first, which
+         * natively cannot happen, the app blocking it everywhere.
+         * Otherwise the wait runs again with what is left of its timeout, unless a
+         * signal the app is to get ended it (os_syscall_eintr_pre_post()).
          */
         kernel_siginfo_t si;
         int sig = signal_dr_held_take(dcontext, &ostd->sigwait_set, &si);
+        if (sig == 0)
+            sig = signal_process_held_take(dcontext, &ostd->sigwait_set, &si);
         if (sig != 0) {
             ostd->syscall_eintr_by_us = false;
             if (app_info == NULL || safe_write_ex(app_info, sizeof(si), &si, NULL))
                 MCXT_SYSCALL_RES(mc) = (reg_t)sig;
             else
                 MCXT_SYSCALL_RES(mc) = (reg_t)-EFAULT;
-        }
+        } else if (res == -EINTR)
+            ostd->syscall_eintr_by_us = true;
         return;
     }
-    if (!ours || (ptr_int_t)MCXT_SYSCALL_RES(mc) <= 0)
+    if (!ours || res <= 0)
         return;
-    if ((int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
-        signal_is_our_suspend(&ostd->sigwait_info)) {
+    if ((int)res == SUSPEND_SIGNAL && signal_is_our_suspend(&ostd->sigwait_info)) {
         LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2,
             "sigtimedwait took our suspend signal: requeued\n");
         dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
@@ -9428,8 +9451,13 @@ pre_system_call(dcontext_t *dcontext)
              * before it sleeps.
              */
             sigtimedwait_pre(dcontext, &set);
+            /* What this thread staged for the process goes there first. */
+            signal_process_held_move(dcontext);
 #    endif
             int sig = signal_dr_held_take(dcontext, &set, &si);
+            /* Then the process's, as the kernel takes the thread's own first. */
+            if (sig == 0)
+                sig = signal_process_held_take(dcontext, &set, &si);
             if (sig != 0) {
                 execute_syscall = false;
 #    if defined(X86) && defined(X64)
