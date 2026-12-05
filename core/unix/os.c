@@ -6958,8 +6958,6 @@ sigtimedwait_post(dcontext_t *dcontext)
     bool ours = ostd->sigwait_info_ours, window = ostd->sigwait_window_eintr;
     d_r_labev('Q', (int)MCXT_SYSCALL_RES(mc), (int)ostd->sigwait_set_valid,
           (int)ours * 2 + (int)window, (int)ostd->syscall_eintr_by_us);
-    if ((int)MCXT_SYSCALL_RES(mc) == -EAGAIN)
-        labdump();
     if (!ostd->sigwait_set_valid)
         return;
     ostd->sigwait_set_valid = false;
@@ -7012,6 +7010,13 @@ os_syscall_eintr_pre_post(dcontext_t *dcontext)
     sigtimedwait_post(dcontext);
     if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext))
         ostd->syscall_eintr_by_us = false;
+    if (dcontext->sys_num == SYS_rt_sigtimedwait) {
+        static int dumped;
+        int r = (int)MCXT_SYSCALL_RES(get_mcontext(dcontext));
+        d_r_labev('R', r, (int)ostd->syscall_eintr_by_us, 0, 0);
+        if (r < 0 && !ostd->syscall_eintr_by_us && dumped++ == 0)
+            labdump();
+    }
 }
 
 /* From handle_post_system_call(), with dcontext->asynch_target the pc after the
