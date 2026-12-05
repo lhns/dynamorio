@@ -5554,6 +5554,46 @@ find_next_fragment_from_gencode(dcontext_t *dcontext, sigcontext_t *sc)
     return f;
 }
 
+#if defined(LINUX) && defined(X86) && defined(X64)
+/* For a signal in the window between the last check of signals_pending in fcache_enter
+ * and the syscall instruction (see record_pending_signal()): the thread goes on from
+ * after the syscall instruction with the app's registers and -EINTR, as if the kernel
+ * had interrupted the syscall.  Returns the app's xax before.
+ */
+static reg_t
+end_syscall_before_entry(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    sigcontext_t *sc = SIGCXT_FROM_UCXT(ucxt);
+    sig_full_cxt_t sc_full;
+    priv_mcontext_t *mc = get_mcontext(dcontext);
+    byte *pc = (byte *)after_do_syscall_addr(dcontext);
+    sig_full_initialize(&sc_full, ucxt);
+    mcontext_to_sigcontext(&sc_full, mc, DR_MC_ALL);
+    sc->SC_XIP = (reg_t)pc;
+    sc->SC_RETURN_REG = -EINTR;
+    /* What the syscall instruction does. */
+    sc->SC_XCX = (reg_t)pc;
+    sc->SC_R11 = mc->xflags;
+    ostd->syscall_eintr_by_us = true;
+    os_syscall_not_entered(dcontext);
+    return mc->xax;
+}
+
+/* Whether a signal the app blocks, here before the syscall is entered, is one the
+ * app's sigtimedwait waits for: natively the wait would take it at once.
+ */
+static bool
+sigwait_window_takes(dcontext_t *dcontext, int sig, byte *pc)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    return ostd->sigwait_set_valid && dcontext->sys_num == SYS_rt_sigtimedwait &&
+        kernel_sigismember(&ostd->sigwait_set, sig) &&
+        in_fcache_enter_unchecked(dcontext, pc) &&
+        get_syscall_method() == SYSCALL_METHOD_SYSCALL;
+}
+#endif
+
 static void
 record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                       sigframe_rt_t *frame, bool forged, byte *access_address)
@@ -5666,6 +5706,17 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     /* The value of blocked may have changed, so we re-start the if-else chain. */
     if (blocked) {
         /* No reroute needed so no action needed. */
+#if defined(LINUX) && defined(X86) && defined(X64)
+        if (sigwait_window_takes(dcontext, sig, pc)) {
+            /* The wait ends before it sleeps, as for an unblocked signal; its post
+             * takes this one from our list (sigtimedwait_post()).
+             */
+            LOG(THREAD, LOG_ASYNCH, 2,
+                "Blocked signal %d before sigtimedwait entered: ending it\n", sig);
+            end_syscall_before_entry(dcontext, ucxt);
+            ostd->sigwait_window_eintr = true;
+        }
+#endif
     } else if (dcontext->currently_stopped) {
         /* We have no way to delay for a currently-native thread. */
         if (reroute) {
@@ -5823,23 +5874,12 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                  * Natively the kernel returns -ERESTARTSYS and the like for some of
                  * these; the post-syscall path of DR deals with the EINTR it sees.
                  */
-                sig_full_cxt_t sc_full;
-                priv_mcontext_t *mc = get_mcontext(dcontext);
                 LOG(THREAD, LOG_ASYNCH, 2,
                     "Signal %d before syscall %d entered (pc " PFX "): ending it\n", sig,
                     dcontext->sys_num, pc);
-                sig_full_initialize(&sc_full, ucxt);
-                mcontext_to_sigcontext(&sc_full, mc, DR_MC_ALL);
-                orig_retval_reg = mc->xax;
-                pc = (byte *)after_do_syscall_addr(dcontext);
-                sc->SC_XIP = (reg_t)pc;
-                sc->SC_RETURN_REG = -EINTR;
-                /* What the syscall instruction does. */
-                sc->SC_XCX = (reg_t)pc;
-                sc->SC_R11 = mc->xflags;
+                orig_retval_reg = end_syscall_before_entry(dcontext, ucxt);
+                pc = (byte *)sc->SC_XIP;
                 at_auto_restart_syscall = true;
-                ostd->syscall_eintr_by_us = true;
-                os_syscall_not_entered(dcontext);
             }
 #endif
         }

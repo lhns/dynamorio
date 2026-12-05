@@ -239,6 +239,12 @@ typedef struct _os_thread_data_t {
      * (sigtimedwait_post()).
      */
     bool sigwait_info_ours;
+    /* The set of an rt_sigtimedwait between its pre and post, and whether our handler
+     * ended it before it slept for a signal of the set (sigtimedwait_post()).
+     */
+    bool sigwait_set_valid;
+    bool sigwait_window_eintr;
+    kernel_sigset_t sigwait_set;
     reg_t sigwait_app_info;
     kernel_siginfo_t sigwait_info;
 
