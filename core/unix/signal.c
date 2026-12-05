@@ -2150,13 +2150,13 @@ requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
 {
     kernel_siginfo_t *siginfo = &pend->rt_frame.info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(&pend->rt_frame);
-    if (dynamo_exited || dcontext->owning_process != get_process_id() ||
-        is_last_app_thread() ||
-        !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
     if (sig == SUSPEND_SIGNAL && (dynamo_exited || dcontext->owning_process != get_process_id() ||
         is_last_app_thread() ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP, (byte *)sc->SC_XSP)))
         LABC(LC_XSKIP);
+    if (dynamo_exited || dcontext->owning_process != get_process_id() ||
+        is_last_app_thread() ||
+        !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
                                 (byte *)sc->SC_XSP))
         return;
     /* The kernel takes another thread's si_code >= 0 only from kill(). */
