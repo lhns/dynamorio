@@ -334,6 +334,9 @@ typedef struct rt_sigframe {
  * app stack, so that we can deliver to a client at a safe spot
  * in rt form.
  */
+/* App signals kept per thread while a receive works on the pending list. */
+#define DEFERRED_MAX 32
+
 typedef struct _sigpending_t {
     sigframe_rt_t rt_frame;
     /* i#182/PR 449996: we provide the faulting access address for SIGSEGV, etc. */
@@ -508,6 +511,13 @@ typedef struct _thread_sig_info_t {
     volatile bool kernel_mask_stale;
     /* "lock" to prevent interrupting signal from messing up sigpending array */
     bool accessing_sigpending;
+    /* An app's instance of our suspend signal, which receive_block() cannot hold,
+     * that arrives while accessing_sigpending is set: added to the list before it is
+     * let go (deferred_drain()).  Allocated apart: the clone record holds a copy of
+     * this struct and must fit in a page.
+     */
+    kernel_siginfo_t *deferred;
+    int num_deferred;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
     kernel_sigset_t receive_blocked;
