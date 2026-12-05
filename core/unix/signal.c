@@ -2992,9 +2992,27 @@ signal_exec_failed(dcontext_t *dcontext)
     signal_kernel_mask_resync(dcontext);
 }
 
+/* The order in which the kernel takes pending signals (next_signal()): the synchronous
+ * ones first, then the lowest number.  Real-time ones are thus taken after the others,
+ * each in the order sent.
+ */
+static bool
+sigwait_takes_before(int a, int b)
+{
+    const uint sync = (1u << (SIGSEGV - 1)) | (1u << (SIGBUS - 1)) |
+        (1u << (SIGILL - 1)) | (1u << (SIGTRAP - 1)) | (1u << (SIGFPE - 1)) |
+        (1u << (SIGSYS - 1));
+    bool sync_a = a <= 32 && (sync & (1u << (a - 1))) != 0;
+    bool sync_b = b <= 32 && (sync & (1u << (b - 1))) != 0;
+    if (sync_a != sync_b)
+        return sync_a;
+    return a < b;
+}
+
 /* The signals DR holds for the app in this thread, while the app blocks them (see
  * kernel_hold_transition() for how they come to be): sigtimedwait takes one first,
- * being older than any the kernel holds, and sigpending includes them.  Not while
+ * being older than any instance of the same signal the kernel holds, unless the
+ * kernel holds one it takes first; and sigpending includes them.  Not while
  * receive_pending_signal() works on the list.
  */
 int
@@ -3008,16 +3026,35 @@ signal_dr_held_take(dcontext_t *dcontext, kernel_sigset_t *set, kernel_siginfo_t
     receive_block(info);
     info->accessing_sigpending = true;
     __asm__ __volatile__("" : : : "memory");
-    for (int sig = 1; sig <= MAX_SIGNUM && taken == 0; sig++) {
+    for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
         sigpending_t *p = info->sigpending[sig];
         if (p == NULL || !kernel_sigismember(set, sig) ||
             !kernel_sigismember(&info->app_sigblocked, sig) || p->unblocked_at_receipt)
             continue;
+        if (taken == 0 || sigwait_takes_before(sig, taken))
+            taken = sig;
+    }
+    /* With the asynchronous signals blocked, the kernel lists all it has pending.  One
+     * it takes first goes first; an instance of the same signal there came after ours.
+     */
+    kernel_sigset_t kernel_pending;
+    if (taken != 0 &&
+        dynamorio_syscall(SYS_rt_sigpending, 2, &kernel_pending, sizeof(kernel_pending)) ==
+            0) {
+        for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+            if (kernel_sigismember(&kernel_pending, sig) && kernel_sigismember(set, sig) &&
+                sigwait_takes_before(sig, taken)) {
+                taken = 0;
+                break;
+            }
+        }
+    }
+    if (taken != 0) {
+        sigpending_t *p = info->sigpending[taken];
         *out = p->rt_frame.info;
-        info->sigpending[sig] = p->next;
+        info->sigpending[taken] = p->next;
         special_heap_free(info->sigheap, p);
         info->num_pending--;
-        taken = sig;
     }
     __asm__ __volatile__("" : : : "memory");
     info->accessing_sigpending = false;
@@ -10010,6 +10047,12 @@ is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting)
             return false;
     }
     return true;
+}
+
+bool
+signal_is_our_suspend(kernel_siginfo_t *siginfo)
+{
+    return is_signal_for_us(siginfo, SUSPEND_SIGNAL);
 }
 
 /* Returns whether to pass on to app */
