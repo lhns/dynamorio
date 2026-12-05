@@ -8672,6 +8672,10 @@ pre_system_call(dcontext_t *dcontext)
             STATS_INC(pre_syscall_ignorable);
     });
     LOG(THREAD, LOG_SYSCALLS, 2, "system call %d\n", dcontext->sys_num);
+    if (dcontext->sys_num == SYS_exit_group) {
+        extern void d_r_labc_print(void);
+        d_r_labc_print();
+    }
 
 #if defined(LINUX) && defined(X86)
     /* PR 313715: If we fail to hook the vsyscall page (xref PR 212570, PR 288330)
