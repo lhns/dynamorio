@@ -597,9 +597,17 @@ tls_thread_preinit(void)
      */
     if (safe_read_tls_magic() == TLS_MAGIC_INVALID) {
         os_local_state_t *tls = (os_local_state_t *)safe_read_tls_self();
-        if (tls != NULL &&
-            tls->state.spill_space.dcontext->owning_thread == get_sys_thread_id())
-            return true;
+        if (tls != NULL) {
+            /* A thread between its TLS setup and its dcontext (a new thread's init)
+             * has a real segment and no dcontext yet: not to be clobbered either.
+             */
+            dcontext_t *dc = tls->state.spill_space.dcontext;
+            thread_id_t owner;
+            if (dc == NULL ||
+                (d_r_safe_read(&dc->owning_thread, sizeof(owner), &owner) &&
+                 owner == get_sys_thread_id()))
+                return true;
+        }
     }
     /* XXX: What about Mac on AMD?  Presumably by the time anyone wants to run
      * that combination the Mac kernel will have fixed this if they haven't already.
