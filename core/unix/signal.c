@@ -878,6 +878,12 @@ kernel_mask_apply(thread_sig_info_t *info)
         info->accessing_sigpending = true;
         __asm__ __volatile__("" : : : "memory");
         kernel_hold_transition(info, &newly);
+        if (info->num_deferred > 0) {
+            dcontext_t *dcontext = get_thread_private_dcontext();
+            if (dcontext != NULL && dcontext->signal_field == info &&
+                deferred_drain(dcontext, info) > 0)
+                dcontext->signals_pending = 1;
+        }
         __asm__ __volatile__("" : : : "memory");
         info->accessing_sigpending = false;
         receive_unblock(info);
@@ -3514,6 +3520,8 @@ process_held_move(dcontext_t *dcontext, bool own_initexit)
         /* num_staged is a hint: an entry it counted may have been dropped or taken. */
         info->num_staged = n < want ? 0 : info->num_staged - n;
         if (self) {
+            if (deferred_drain(dcontext, info) > 0)
+                dcontext->signals_pending = 1;
             __asm__ __volatile__("" : : : "memory");
             info->accessing_sigpending = false;
             receive_unblock(info);
@@ -6343,6 +6351,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 d->gs = sc->gs;
                 d->fs = sc->fs;
                 d->ss = sc->__pad0;
+                d->process_held = kernel_sigismember(&info->app_sigblocked, sig) &&
+                    process_held_qualifies(dcontext, info, sig, &frame->info, pc, xsp);
+                d->seq = d->process_held
+                    ? atomic_add_exchange_int(&info->sighand->held_seq, 1)
+                    : 0;
                 /* After the entry: deferred_drain() reads the count, then the entry. */
                 __asm__ __volatile__("" : : : "memory");
                 info->num_deferred++;
@@ -9341,6 +9354,10 @@ deferred_drain(dcontext_t *dcontext, thread_sig_info_t *info)
 #endif
             pend->access_address = NULL;
             pend->unblocked_at_receipt = false;
+            pend->process_held = d->process_held;
+            pend->seq = d->seq;
+            if (d->process_held)
+                info->num_staged++;
             pending_push_head(info, sig, pend);
             pending_move_head_to_tail(info, sig);
             info->num_pending++;

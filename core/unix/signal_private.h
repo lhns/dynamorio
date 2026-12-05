@@ -339,12 +339,16 @@ typedef struct rt_sigframe {
 
 /* One of them: its siginfo and what of its frame the mcontext does not give at
  * delivery, as for any signal that came in DR code: the ucontext flags and the segment
- * selectors, which the app's sigreturn hands back to the kernel (x86-64 only).
+ * selectors, which the app's sigreturn hands back to the kernel (x86-64 only).  An
+ * instance that is the process's (process_held_qualifies()) at arrival is staged at the
+ * drain, with the sequence number it took then.
  */
 typedef struct _deferred_signal_t {
     kernel_siginfo_t info;
     unsigned long uc_flags;
     unsigned short cs, gs, fs, ss;
+    bool process_held;
+    int seq;
 } deferred_signal_t;
 
 typedef struct _sigpending_t {
