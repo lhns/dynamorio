@@ -5580,16 +5580,15 @@ end_syscall_before_entry(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
     return mc->xax;
 }
 
-/* Whether a signal the app blocks, here before the syscall is entered, is one the
- * app's sigtimedwait waits for: natively the wait would take it at once.
+/* Whether a signal the app blocks is one the app's sigtimedwait, past its pre-syscall
+ * and not yet in the kernel, waits for: natively the wait would take it at once.
  */
 static bool
-sigwait_window_takes(dcontext_t *dcontext, int sig, byte *pc)
+sigwait_wants(dcontext_t *dcontext, int sig)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     return ostd->sigwait_set_valid && dcontext->sys_num == SYS_rt_sigtimedwait &&
         kernel_sigismember(&ostd->sigwait_set, sig) &&
-        in_fcache_enter_unchecked(dcontext, pc) &&
         get_syscall_method() == SYSCALL_METHOD_SYSCALL;
 }
 #endif
@@ -5707,14 +5706,19 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     if (blocked) {
         /* No reroute needed so no action needed. */
 #if defined(LINUX) && defined(X86) && defined(X64)
-        if (sigwait_window_takes(dcontext, sig, pc)) {
-            /* The wait ends before it sleeps, as for an unblocked signal; its post
-             * takes this one from our list (sigtimedwait_post()).
+        if (sigwait_wants(dcontext, sig)) {
+            /* The wait ends before it sleeps, as for an unblocked signal (after
+             * fcache_enter's check here, else at that check or before it, through
+             * signal_interrupt_syscall_before_entry()); its post takes this one from
+             * our list (sigtimedwait_post()).
              */
             LOG(THREAD, LOG_ASYNCH, 2,
                 "Blocked signal %d before sigtimedwait entered: ending it\n", sig);
-            end_syscall_before_entry(dcontext, ucxt);
-            ostd->sigwait_window_eintr = true;
+            if (in_fcache_enter_unchecked(dcontext, pc)) {
+                end_syscall_before_entry(dcontext, ucxt);
+                ostd->sigwait_window_eintr = true;
+            } else if (dcontext->signals_pending == 0)
+                dcontext->signals_pending = 1;
         }
 #endif
     } else if (dcontext->currently_stopped) {
@@ -8510,11 +8514,22 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     if (get_syscall_method() != SYSCALL_METHOD_SYSCALL || dcontext->sys_was_int ||
         !os_syscall_may_block(dcontext))
         return false;
+    bool for_wait = false;
     for (sig = 1; sig <= MAX_SIGNUM && pend == NULL; sig++) {
         if (info->sigpending[sig] != NULL &&
             (info->sigpending[sig]->unblocked_at_receipt ||
              !kernel_sigismember(&info->app_sigblocked, sig)))
             pend = info->sigpending[sig];
+    }
+    /* Or one the app blocks that its sigtimedwait waits for: the wait's post takes
+     * it (sigtimedwait_post()), and no handler runs.
+     */
+    for (int i = 1; i <= MAX_SIGNUM && pend == NULL; i++) {
+        if (info->sigpending[i] != NULL && sigwait_wants(dcontext, i)) {
+            sig = i + 1; /* as the first loop leaves it */
+            pend = info->sigpending[i];
+            for_wait = true;
+        }
     }
     if (pend == NULL)
         return false;
@@ -8530,6 +8545,10 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     mc->xax = (reg_t)-EINTR;
     os_syscall_not_entered(dcontext);
     ostd->syscall_eintr_by_us = true;
+    if (for_wait) {
+        ostd->sigwait_window_eintr = true;
+        return true;
+    }
     /* The handler's frame: with SA_RESTART, back at the syscall (the frame's registers
      * are the mcontext's, adjust_syscall_for_restart()'s are the kernel's). */
     kernel_sigaction_t *act = info->sighand->action[sig];

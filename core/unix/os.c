@@ -6905,6 +6905,18 @@ sigtimedwait_pre(dcontext_t *dcontext, kernel_sigset_t *set)
     set_syscall_param(dcontext, 1, (reg_t)&ostd->sigwait_info);
 }
 
+/* Undoes sigtimedwait_pre() for a wait that is not run. */
+static void
+sigtimedwait_skip(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (ostd->sigwait_info_ours)
+        set_syscall_param(dcontext, 1, (reg_t)ostd->sigwait_app_info);
+    ostd->sigwait_set_valid = false;
+    ostd->sigwait_info_ours = false;
+    ostd->sigwait_window_eintr = false;
+}
+
 /* Before post_system_call(), for an rt_sigtimedwait sigtimedwait_pre() gave our
  * siginfo: the app's argument comes back, with what the kernel wrote.  A suspend of
  * ours the wait took goes back to this thread, to our handler, and the wait ends
@@ -9411,9 +9423,18 @@ pre_system_call(dcontext_t *dcontext)
         if (uset != NULL && sys_param(dcontext, 3) == sizeof(set) &&
             d_r_safe_read(uset, sizeof(set), &set)) {
             kernel_siginfo_t si;
+#    if defined(X86) && defined(X64)
+            /* First: a signal of the set that comes after the take ends the wait
+             * before it sleeps.
+             */
+            sigtimedwait_pre(dcontext, &set);
+#    endif
             int sig = signal_dr_held_take(dcontext, &set, &si);
             if (sig != 0) {
                 execute_syscall = false;
+#    if defined(X86) && defined(X64)
+                sigtimedwait_skip(dcontext);
+#    endif
                 if (uinfo == NULL || safe_write_ex(uinfo, sizeof(si), &si, NULL)) {
                     set_success_return_val(dcontext, sig);
                 } else {
@@ -9425,8 +9446,6 @@ pre_system_call(dcontext_t *dcontext)
                  * argument goes back here.
                  */
                 syscall_restart_post(dcontext);
-            } else {
-                sigtimedwait_pre(dcontext, &set);
 #    endif
             }
         }
