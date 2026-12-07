@@ -9389,6 +9389,9 @@ receive_unblock(thread_sig_info_t *info)
 void
 signal_bp48_release(void)
 {
+    /* Not in standalone use (an offline tool linking DR), where there are no threads. */
+    if (standalone_library || !dynamo_initialized)
+        return;
     dcontext_t *dcontext = get_thread_private_dcontext();
     if (dcontext == NULL || dcontext->signal_field == NULL)
         return;
