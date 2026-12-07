@@ -334,6 +334,9 @@ typedef struct rt_sigframe {
  * app stack, so that we can deliver to a client at a safe spot
  * in rt form.
  */
+/* lab prototype: pending entries past which the app's 48 is blocked in the kernel. */
+#define BP48_K 256
+
 typedef struct _sigpending_t {
     sigframe_rt_t rt_frame;
     /* i#182/PR 449996: we provide the faulting access address for SIGSEGV, etc. */
@@ -499,7 +502,7 @@ typedef struct _thread_sig_info_t {
     int num_staged;
     /* count of pending signals */
     int num_pending;
-    int lab_max, lab_rec, lab_del, lab_def, lab_ovf, lab_drop, lab_maxdef; uint64 lab_t0;
+    int lab_max, lab_rec, lab_del, lab_def, lab_ovf, lab_drop, lab_maxdef, lab_bp, lab_bpu, lab_bpr; uint64 lab_t0;
     /* are the pending still on one special heap unit? */
     bool multiple_pending_units;
     /* Set by another thread's close of a signalfd of ours (sigfd_pipe_free()): what the
