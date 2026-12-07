@@ -335,10 +335,11 @@ lab_tick(thread_sig_info_t *info)
     if (info->lab_t0 == 0)
         info->lab_t0 = query_time_millis();
     print_file(STDERR,
-               "LABP tid=%d ms=%d rec=%d del=%d pending=%d max=%d def=%d ovf=%d drop=%d\n",
+               "LABP tid=%d ms=%d rec=%d del=%d pending=%d max=%d def=%d ovf=%d drop=%d shed=%d unshed=%d\n",
                get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
                info->lab_rec, info->lab_del, info->num_pending, info->lab_max,
-               info->lab_def, info->lab_ovf, info->lab_drop);
+               info->lab_def, info->lab_ovf, info->lab_drop, info->lab_shed,
+               info->lab_unshed);
 }
 
 static void
@@ -2287,10 +2288,11 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     if (info->lab_rec > 0 || info->lab_drop > 0)
         print_file(STDERR,
                    "LABZ tid=%d max=%d rec=%d del=%d left=%d ms=%d def=%d maxdef=%d ovf=%d "
-                   "drop=%d\n",
+                   "drop=%d shed=%d unshed=%d\n",
                    get_sys_thread_id(), info->lab_max, info->lab_rec, info->lab_del,
                    info->num_pending, (int)(query_time_millis() - info->lab_t0),
-                   info->lab_def, info->lab_maxdef, info->lab_ovf, info->lab_drop);
+                   info->lab_def, info->lab_maxdef, info->lab_ovf, info->lab_drop,
+                   info->lab_shed, info->lab_unshed);
     info->num_pending = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
@@ -6364,7 +6366,19 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
 #if defined(LINUX) && defined(X86) && defined(X64)
         if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
-            info->accessing_sigpending && !dcontext->is_exiting) {
+            info->accessing_sigpending && !dcontext->is_exiting &&
+            info->num_pending + info->num_deferred >= DEFERRED_SHED_AT &&
+            !info->deferred_shed) {
+            info->deferred_shed = true;
+            info->lab_shed++;
+        }
+        /* Shedding: the thread gets 48s faster than it delivers them, and keeping
+         * them all would keep it delivering for good.  Drop as before the defer until
+         * it has nothing left to deliver (receive_pending_signal()).
+         */
+        if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
+            info->accessing_sigpending && !dcontext->is_exiting &&
+            !info->deferred_shed) {
             if (info->num_deferred < DEFERRED_MAX) {
                 deferred_signal_t *d = &info->deferred[info->num_deferred];
                 d->info = frame->info;
@@ -9588,6 +9602,10 @@ receive_pending_signal(dcontext_t *dcontext)
     } else if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
         dcontext->signals_pending = drained ? 1 : 0;
+        if (!drained && info->deferred_shed) {
+            info->deferred_shed = false;
+            info->lab_unshed++;
+        }
     }
     /* Last: a signal held back meanwhile arrives right here and sets signals_pending,
      * which must not be cleared after it.
