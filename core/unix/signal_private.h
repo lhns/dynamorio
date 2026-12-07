@@ -336,6 +336,10 @@ typedef struct rt_sigframe {
  */
 /* App signals kept per thread while a receive works on the pending list. */
 #define DEFERRED_MAX 32
+/* Pending entries at which a thread stops deferring until it has delivered them all
+ * (thread_sig_info_t.deferred_shed): a flood of 48s it cannot keep up with.
+ */
+#define DEFERRED_SHED_AT 4096
 
 /* One of them: its siginfo and what of its frame the mcontext does not give at
  * delivery, as for any signal that came in DR code: the ucontext flags and the segment
@@ -532,6 +536,10 @@ typedef struct _thread_sig_info_t {
      */
     deferred_signal_t *deferred;
     int num_deferred;
+    /* Set at DEFERRED_SHED_AT pending, cleared once nothing is left to deliver: while
+     * set, such a 48 is dropped instead.
+     */
+    bool deferred_shed;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
     kernel_sigset_t receive_blocked;

@@ -6342,7 +6342,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
 #if defined(LINUX) && defined(X86) && defined(X64)
         if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
-            info->accessing_sigpending && !dcontext->is_exiting) {
+            info->accessing_sigpending && !dcontext->is_exiting &&
+            info->num_pending + info->num_deferred >= DEFERRED_SHED_AT)
+            info->deferred_shed = true;
+        /* Shedding: the thread gets 48s faster than it delivers them, and keeping
+         * them all would keep it delivering for good.  Drop as before the defer until
+         * it has nothing left to deliver (receive_pending_signal()).
+         */
+        if (sig == SUSPEND_SIGNAL && ostd->processing_signal == 0 &&
+            info->accessing_sigpending && !dcontext->is_exiting &&
+            !info->deferred_shed) {
             if (info->num_deferred < DEFERRED_MAX) {
                 deferred_signal_t *d = &info->deferred[info->num_deferred];
                 d->info = frame->info;
@@ -9547,6 +9556,8 @@ receive_pending_signal(dcontext_t *dcontext)
     } else if (sig > MAX_SIGNUM) {
         LOG(THREAD, LOG_ASYNCH, 3, "\tclearing signals_pending flag\n");
         dcontext->signals_pending = drained ? 1 : 0;
+        if (!drained)
+            info->deferred_shed = false;
     }
     /* Last: a signal held back meanwhile arrives right here and sets signals_pending,
      * which must not be cleared after it.
