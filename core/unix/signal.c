@@ -332,10 +332,12 @@ lab_tick(thread_sig_info_t *info)
     if (info->lab_t0 == 0)
         info->lab_t0 = query_time_millis();
     print_file(STDERR,
-               "LABP tid=%d ms=%d rec=%d del=%d pending=%d max=%d def=%d ovf=%d drop=%d\n",
+               "LABP tid=%d ms=%d rec=%d del=%d pending=%d max=%d def=%d ovf=%d drop=%d bp=%d bpu=%d "
+               "bpr=%d\n",
                get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
                info->lab_rec, info->lab_del, info->num_pending, info->lab_max,
-               info->lab_def, info->lab_ovf, info->lab_drop);
+               info->lab_def, info->lab_ovf, info->lab_drop, info->lab_bp, info->lab_bpu,
+               info->lab_bpr);
 }
 
 static void
@@ -2276,10 +2278,11 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
     if (info->lab_rec > 0 || info->lab_drop > 0)
         print_file(STDERR,
                    "LABZ tid=%d max=%d rec=%d del=%d left=%d ms=%d def=%d maxdef=%d ovf=%d "
-                   "drop=%d\n",
+                   "drop=%d bp=%d bpu=%d bpr=%d\n",
                    get_sys_thread_id(), info->lab_max, info->lab_rec, info->lab_del,
                    info->num_pending, (int)(query_time_millis() - info->lab_t0),
-                   info->lab_def, info->lab_maxdef, info->lab_ovf, info->lab_drop);
+                   info->lab_def, info->lab_maxdef, info->lab_ovf, info->lab_drop,
+                   info->lab_bp, info->lab_bpu, info->lab_bpr);
     info->num_pending = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
@@ -6848,6 +6851,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                                info->lab_max);
             }
             overflow_block(info, sig, ucxt);
+            /* lab prototype: backpressure on the app's 48 past BP48_K pending. */
+            if (sig == SUSPEND_SIGNAL && info->num_pending >= BP48_K &&
+                !kernel_sigismember(SIGMASK_FROM_UCXT(ucxt), sig)) {
+                kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
+                kernel_sigaddset(&info->overflow_blocked, sig);
+                info->lab_bp++;
+            }
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
                 info->multiple_pending_units = true;
@@ -9313,10 +9323,35 @@ receive_unblock(thread_sig_info_t *info)
     kernel_sigemptyset(&info->receive_blocked);
     bool half_empty = info->num_pending <= DYNAMO_OPTION(max_pending_signals) / 2;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
+        if (sig == SUSPEND_SIGNAL) {
+            if (kernel_sigismember(&info->overflow_blocked, sig) &&
+                info->num_pending <= BP48_K / 2) {
+                kernel_sigdelset(&info->overflow_blocked, sig);
+                info->lab_bpu++;
+            }
+            continue;
+        }
         if (kernel_sigismember(&info->overflow_blocked, sig) &&
             (half_empty || info->sigpending[sig] == NULL))
             kernel_sigdelset(&info->overflow_blocked, sig);
     }
+    kernel_mask_apply(info);
+}
+
+/* lab prototype: a thread about to wait (a syscall, a DR lock, a yield or sleep)
+ * takes the app's 48 again, so that our suspend reaches it.
+ */
+void
+signal_bp48_release(void)
+{
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    if (dcontext == NULL || dcontext->signal_field == NULL)
+        return;
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
+        return;
+    kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+    info->lab_bpr++;
     kernel_mask_apply(info);
 }
 
