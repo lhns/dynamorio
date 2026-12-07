@@ -327,7 +327,7 @@ receive_unblock(thread_sig_info_t *info);
 static void
 lab_tick(thread_sig_info_t *info)
 {
-    if (((info->lab_rec + info->lab_drop + info->lab_def) & 65535) != 0)
+    if (true || ((info->lab_rec + info->lab_drop + info->lab_def) & 65535) != 0)
         return;
     if (info->lab_t0 == 0)
         info->lab_t0 = query_time_millis();
@@ -2315,7 +2315,7 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         info->sigpending[i] = NULL;
         info->sigpending_tail[i] = NULL;
     }
-    if (info->lab_rec > 0 || info->lab_drop > 0)
+    if (false && (info->lab_rec > 0 || info->lab_drop > 0))
         print_file(STDERR,
                    "LABZ tid=%d max=%d rec=%d del=%d left=%d ms=%d def=%d maxdef=%d ovf=%d "
                    "drop=%d bp=%d bpu=%d bpr=%d\n",
@@ -6885,7 +6885,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             lab_tick(info);
             if (info->num_pending > info->lab_max) {
                 info->lab_max = info->num_pending;
-                if ((info->lab_max & 4095) == 0)
+                if (false && (info->lab_max & 4095) == 0)
                     print_file(STDERR, "LABQ tid=%d pending=%d\n", get_sys_thread_id(),
                                info->lab_max);
             }
