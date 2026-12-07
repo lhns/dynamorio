@@ -326,6 +326,21 @@ receive_unblock(thread_sig_info_t *info);
 static int
 deferred_drain(dcontext_t *dcontext, thread_sig_info_t *info);
 
+/* lab: a periodic print of the receive counters, to see a stall's shape. */
+static void
+lab_tick(thread_sig_info_t *info)
+{
+    if (((info->lab_rec + info->lab_drop + info->lab_def) & 65535) != 0)
+        return;
+    if (info->lab_t0 == 0)
+        info->lab_t0 = query_time_millis();
+    print_file(STDERR,
+               "LABP tid=%d ms=%d rec=%d del=%d pending=%d max=%d def=%d ovf=%d drop=%d\n",
+               get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
+               info->lab_rec, info->lab_del, info->num_pending, info->lab_max,
+               info->lab_def, info->lab_ovf, info->lab_drop);
+}
+
 static void
 overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
 
@@ -6367,6 +6382,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 __asm__ __volatile__("" : : : "memory");
                 info->num_deferred++;
                 info->lab_def++;
+                lab_tick(info);
                 if (info->num_deferred > info->lab_maxdef)
                     info->lab_maxdef = info->num_deferred;
                 dcontext->signals_pending = 1;
@@ -6381,8 +6397,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             info->lab_ovf++;
         }
 #endif
-        if (sig == SUSPEND_SIGNAL)
+        if (sig == SUSPEND_SIGNAL) {
             info->lab_drop++;
+            lab_tick(info);
+        }
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
@@ -6880,6 +6898,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             info->num_pending++;
             if (info->lab_rec++ == 0)
                 info->lab_t0 = query_time_millis();
+            lab_tick(info);
             if (info->num_pending > info->lab_max) {
                 info->lab_max = info->num_pending;
                 if ((info->lab_max & 4095) == 0)
