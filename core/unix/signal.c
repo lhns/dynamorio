@@ -6026,6 +6026,15 @@ adjust_syscall_for_restart(dcontext_t *dcontext, thread_sig_info_t *info, int si
         !TESTANY(SA_RESTART, info->sighand->action[sig]->flags)) {
         return false;
     }
+#if defined(LINUX) && defined(X86) && defined(X64)
+    /* Nor for a syscall the kernel never restarts after a handler.  The kernel itself
+     * ends those with EINTR for our handler, so we only get here for one we ended
+     * before it was entered (end_syscall_before_entry()), or with the pc still at the
+     * syscall instruction: a sigsuspend would sleep again past the signal.
+     */
+    if (app_signal_ends_syscall(info, sig, dcontext->sys_num))
+        return false;
+#endif
     /* XXX i#1145: some syscalls are never restarted when interrupted by a signal.
      * We check those that are simple to distinguish below, but not all are.  We have
      * this under an option so it can be disabled if necessary.
