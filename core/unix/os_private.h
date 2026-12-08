@@ -236,6 +236,12 @@ typedef struct _os_thread_data_t {
      */
     bool syscall_restarting;
     app_pc restart_pc; /* The syscall instruction run again. */
+    /* Our EINTR with a signal of the app's to deliver (os_syscall_eintr_pre_post()),
+     * and then the syscall instruction that signal decides on (eintr_pc), as one that
+     * came during the syscall would (os_syscall_restart_cancel()).
+     */
+    bool syscall_eintr_for_app;
+    app_pc eintr_pc;
     os_timespec_t syscall_start;
     int restart_param; /* The replaced argument's index plus 1 (0: none). */
     reg_t restart_param_value;
