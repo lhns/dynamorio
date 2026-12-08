@@ -6901,10 +6901,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             copy_frame_to_pending(dcontext, sig, frame, access_address);
 
             /* i#1145: check whether we should auto-restart an interrupted syscall.
-             * Not for a staged entry, never delivered here: our EINTR restarts it
-             * (os_restart_interrupted_syscall()).
+             * Not for a signal this thread blocks (staged or rerouted), never
+             * delivered here: our EINTR restarts it (os_restart_interrupted_syscall()).
              */
-            if (at_auto_restart_syscall && !process_held) {
+            if (at_auto_restart_syscall && !reroute) {
                 /* Adjust the pending frame to restart the syscall, if applicable */
                 sigframe_rt_t *frame = &(info->sigpending[sig]->rt_frame);
                 sigcontext_t *sc_pend = get_sigcontext_from_rt_frame(frame);
@@ -6942,11 +6942,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         if (!blocked && dcontext->signals_pending == 0)
             dcontext->signals_pending = 1;
 #if defined(LINUX) && defined(X86) && defined(X64)
-        /* It ended a blocking syscall (our EINTR, or the kernel's): that syscall runs
-         * again whatever its kind (os_restart_interrupted_syscall()).
+        /* A signal this thread blocks, staged for the process or rerouted to a thread
+         * that does not, ended a blocking syscall (our EINTR, or the kernel's):
+         * natively it would not have, so that syscall runs again whatever its kind
+         * (os_restart_interrupted_syscall()).
          */
-        if (process_held && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
-            ostd->syscall_eintr_staged = true;
+        if (reroute && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
+            ostd->syscall_eintr_blocked = true;
 #endif
     }
     ostd->processing_signal--;

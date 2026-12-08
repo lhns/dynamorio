@@ -6866,7 +6866,7 @@ syscall_restart_pre(dcontext_t *dcontext)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     int param, clock;
     ostd->syscall_eintr_by_us = false;
-    ostd->syscall_eintr_staged = false;
+    ostd->syscall_eintr_blocked = false;
     ostd->syscall_eintr_for_app = false;
     ostd->eintr_pc = NULL;
     if (ostd->syscall_restarting)
@@ -7027,20 +7027,20 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     byte insn[2];
     app_pc pc = dcontext->asynch_target - 2;
     int param, clock, kind;
-    bool staged = ostd->syscall_eintr_staged;
+    bool blocked = ostd->syscall_eintr_blocked;
     bool for_app = ostd->syscall_eintr_for_app;
     ostd->syscall_eintr_for_app = false;
     ostd->eintr_pc = NULL;
     if (!ostd->syscall_eintr_by_us && !for_app)
         return false;
     ostd->syscall_eintr_by_us = false;
-    ostd->syscall_eintr_staged = false;
-    /* A staged instance restarts any syscall: a socket read with SO_RCVTIMEO then
-     * runs again with its full timeout, which only a storm of such instances, each
-     * blocked in every thread, could stretch.
+    ostd->syscall_eintr_blocked = false;
+    /* A signal this thread blocks restarts any syscall: a socket read with
+     * SO_RCVTIMEO then runs again with its full timeout, which only a storm of such
+     * signals could stretch.
      */
     if ((ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR || dcontext->sys_was_int ||
-        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num)))
+        (!blocked && !syscall_restart_keeps_timing(dcontext->sys_num)))
         return false;
     /* The app's own syscall instruction. */
     if (!d_r_safe_read(pc, sizeof(insn), insn) || insn[0] != 0x0f || insn[1] != 0x05)
