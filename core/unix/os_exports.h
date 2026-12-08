@@ -522,8 +522,11 @@ receive_pending_signal(dcontext_t *dcontext);
 void
 signal_check_receive_unblocked(dcontext_t *dcontext);
 /* lab prototype: see signal.c. */
+#define BP48_SITE_KSYNCH -1
+#define BP48_SITE_YIELD -2
+#define BP48_SITE_SLEEP -3
 void
-signal_bp48_release(void);
+signal_bp48_release(int site);
 void
 os_syscall_eintr_pre_post(dcontext_t *dcontext);
 bool

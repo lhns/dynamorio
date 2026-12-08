@@ -323,6 +323,38 @@ receive_block(thread_sig_info_t *info);
 static void
 receive_unblock(thread_sig_info_t *info);
 
+/* lab: where the releases were: sigreturn, futex, other syscalls (the three most
+ * frequent numbers), DR waits, yields, sleeps.
+ */
+static const char *
+lab_sites(thread_sig_info_t *info)
+{
+    static char buf[160]; /* lab only: racy between threads, fine for a print */
+    int top[3] = { -1, -1, -1 };
+    for (int n = 0; n < LAB_NSYS; n++) {
+        if (n == 15 || n == 202 || info->lab_rs_sys[n] == 0)
+            continue;
+        for (int k = 0; k < 3; k++) {
+            if (top[k] < 0 || info->lab_rs_sys[n] > info->lab_rs_sys[top[k]]) {
+                for (int j = 2; j > k; j--)
+                    top[j] = top[j - 1];
+                top[k] = n;
+                break;
+            }
+        }
+    }
+    snprintf(buf, sizeof(buf),
+             "rs_sigret=%d rs_futex=%d rs_other=%d rs_ksynch=%d rs_yield=%d rs_sleep=%d "
+             "top=%d:%d,%d:%d,%d:%d",
+             info->lab_rs_sys[15], info->lab_rs_sys[202], info->lab_rs_other,
+             info->lab_rs_ksynch, info->lab_rs_yield, info->lab_rs_sleep, top[0],
+             top[0] < 0 ? 0 : info->lab_rs_sys[top[0]], top[1],
+             top[1] < 0 ? 0 : info->lab_rs_sys[top[1]], top[2],
+             top[2] < 0 ? 0 : info->lab_rs_sys[top[2]]);
+    buf[sizeof(buf) - 1] = 0;
+    return buf;
+}
+
 /* lab: a periodic print of the receive counters, to see a stall's shape. */
 static void
 lab_tick(thread_sig_info_t *info)
@@ -337,7 +369,7 @@ lab_tick(thread_sig_info_t *info)
                get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
                info->lab_rec, info->lab_del, info->num_pending, info->lab_max,
                info->lab_def, info->lab_ovf, info->lab_drop, info->lab_bp, info->lab_bpu,
-               info->lab_bpr);
+               info->lab_bpr, lab_sites(info));
 }
 
 static void
@@ -2322,7 +2354,7 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
                    get_sys_thread_id(), info->lab_max, info->lab_rec, info->lab_del,
                    info->num_pending, (int)(query_time_millis() - info->lab_t0),
                    info->lab_def, info->lab_maxdef, info->lab_ovf, info->lab_drop,
-                   info->lab_bp, info->lab_bpu, info->lab_bpr);
+                   info->lab_bp, info->lab_bpu, info->lab_bpr, lab_sites(info));
     info->num_pending = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
@@ -9387,7 +9419,7 @@ receive_unblock(thread_sig_info_t *info)
  * takes the app's 48 again, so that our suspend reaches it.
  */
 void
-signal_bp48_release(void)
+signal_bp48_release(int site)
 {
     /* Not in standalone use (an offline tool linking DR), where there are no threads. */
     if (standalone_library || !dynamo_initialized)
@@ -9400,6 +9432,18 @@ signal_bp48_release(void)
         return;
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
     info->lab_bpr++;
+    if (site >= 0 && site < LAB_NSYS) {
+        info->lab_rs_sys[site]++;
+        if (site != 15 && site != 202)
+            info->lab_rs_other++;
+    } else if (site == BP48_SITE_KSYNCH)
+        info->lab_rs_ksynch++;
+    else if (site == BP48_SITE_YIELD)
+        info->lab_rs_yield++;
+    else if (site == BP48_SITE_SLEEP)
+        info->lab_rs_sleep++;
+    else
+        info->lab_rs_other++;
     kernel_mask_apply(info);
 }
 

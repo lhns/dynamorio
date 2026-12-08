@@ -4212,7 +4212,7 @@ os_heap_get_commit_limit(size_t *commit_used, size_t *commit_limit)
 void
 os_thread_yield(void)
 {
-    signal_bp48_release();
+    signal_bp48_release(BP48_SITE_YIELD);
 #ifdef MACOS
     /* XXX i#1291: use raw syscall instead */
     swtch_pri(0);
@@ -4286,7 +4286,7 @@ os_thread_sleep(uint64 milliseconds)
     int count = 0;
 #endif
     struct timespec req;
-    signal_bp48_release();
+    signal_bp48_release(BP48_SITE_SLEEP);
     req.tv_sec = (milliseconds / 1000);
     /* docs say can go up to 1000000000, but doesn't work on FC9 */
     req.tv_nsec = (milliseconds % 1000) * 1000000;
@@ -8708,7 +8708,6 @@ pre_system_call(dcontext_t *dcontext)
     bool execute_syscall = true;
     dr_where_am_i_t old_whereami = dcontext->whereami;
     dcontext->whereami = DR_WHERE_SYSCALL_HANDLER;
-    signal_bp48_release();
     /* XXX We haven't yet done the work to detect which syscalls we
      * can determine a priori will fail. Once we do, we will set the
      * expect_last_syscall_to_fail to true for those case, and can
@@ -8721,6 +8720,7 @@ pre_system_call(dcontext_t *dcontext)
      * in syscall itself)
      */
     dcontext->sys_num = os_normalized_sysnum((int)MCXT_SYSNUM_REG(mc), NULL, dcontext);
+    signal_bp48_release(dcontext->sys_num);
     /* A new syscall: the thread has left any it was interrupted in. */
     signal_forget_syscall_restart(dcontext);
 #if defined(LINUX) && defined(X86) && defined(X64)
