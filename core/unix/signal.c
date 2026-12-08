@@ -344,9 +344,9 @@ lab_sites(thread_sig_info_t *info)
         }
     }
     snprintf(buf, sizeof(buf),
-             "rs_sigret=%d rs_futex=%d rs_other=%d rs_ksynch=%d rs_yield=%d rs_sleep=%d "
-             "top=%d:%d,%d:%d,%d:%d",
-             info->lab_rs_sys[15], info->lab_rs_sys[202], info->lab_rs_other,
+             "bpx=%d bpm=%d rs_sigret=%d rs_futex=%d rs_other=%d rs_ksynch=%d rs_yield=%d "
+             "rs_sleep=%d top=%d:%d,%d:%d,%d:%d",
+             info->lab_bpx, info->lab_bpm, info->lab_rs_sys[15], info->lab_rs_sys[202], info->lab_rs_other,
              info->lab_rs_ksynch, info->lab_rs_yield, info->lab_rs_sleep, top[0],
              top[0] < 0 ? 0 : info->lab_rs_sys[top[0]], top[1],
              top[1] < 0 ? 0 : info->lab_rs_sys[top[1]], top[2],
@@ -6924,6 +6924,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             overflow_block(info, sig, ucxt);
             /* lab prototype: backpressure on the app's 48 past BP48_K pending. */
             if (sig == SUSPEND_SIGNAL && info->num_pending >= BP48_K &&
+                !kernel_sigismember(&info->app_sigblocked, sig) &&
                 !kernel_sigismember(SIGMASK_FROM_UCXT(ucxt), sig)) {
                 kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
                 kernel_sigaddset(&info->overflow_blocked, sig);
@@ -9415,6 +9416,63 @@ receive_unblock(thread_sig_info_t *info)
     kernel_mask_apply(info);
 }
 
+/* lab: a sigreturn to a context that blocks 48: the pending 48s do not drain, so the
+ * kernel must not keep 48 for us either.
+ */
+static void
+bp48_release_if_app_blocks(thread_sig_info_t *info)
+{
+    if (kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) &&
+        kernel_sigismember(&info->app_sigblocked, SUSPEND_SIGNAL)) {
+        kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+        info->lab_bpm++;
+        kernel_mask_apply(info);
+    }
+}
+
+/* lab: syscalls that never wait for an event: no release before them. */
+static bool
+bp48_syscall_cannot_block(int sysnum)
+{
+    switch (sysnum) {
+    case SYS_rt_sigreturn:
+    case SYS_rt_sigaction:
+    case SYS_rt_sigpending:
+    case SYS_sigaltstack:
+    case SYS_getpid:
+    case SYS_gettid:
+    case SYS_getppid:
+    case SYS_kill:
+    case SYS_tkill:
+    case SYS_tgkill:
+    case SYS_rt_sigqueueinfo:
+    case SYS_rt_tgsigqueueinfo:
+    case SYS_mmap:
+    case SYS_munmap:
+    case SYS_mprotect:
+    case SYS_madvise:
+    case SYS_mremap:
+    case SYS_brk:
+    case SYS_clock_gettime:
+    case SYS_gettimeofday:
+    case SYS_getrusage:
+    case SYS_sched_yield:
+    case SYS_sched_getaffinity:
+    case SYS_set_robust_list:
+    case SYS_set_tid_address:
+    case SYS_getcpu:
+    case SYS_prctl:
+#    ifdef SYS_arch_prctl
+    case SYS_arch_prctl:
+#    endif
+#    ifdef SYS_rseq
+    case SYS_rseq:
+#    endif
+        return true;
+    }
+    return false;
+}
+
 /* lab prototype: a thread about to wait (a syscall, a DR lock, a yield or sleep)
  * takes the app's 48 again, so that our suspend reaches it.
  */
@@ -9430,6 +9488,10 @@ signal_bp48_release(int site)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
         return;
+    if (site >= 0 && bp48_syscall_cannot_block(site)) {
+        info->lab_bpx++;
+        return;
+    }
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
     info->lab_bpr++;
     if (site >= 0 && site < LAB_NSYS) {
@@ -9732,6 +9794,7 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
 
         /* Discard blocked signals, re-set from prev mask stored in frame. */
         set_blocked_and_sync(dcontext, SIGMASK_FROM_UCXT(ucxt), true /*absolute*/);
+        bp48_release_if_app_blocks(info);
         /* As set by set_blocked_and_sync(). */
         kernel_mask_compute(info, &our_mask);
         /* Restore DR's so sigreturn syscall won't change it. */
