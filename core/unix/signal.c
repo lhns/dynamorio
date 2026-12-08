@@ -1847,6 +1847,46 @@ app_ignores_signal(thread_sig_info_t *info, int sig)
         default_action[sig] == DEFAULT_IGNORE;
 }
 
+#if defined(LINUX) && defined(X86) && defined(X64)
+/* Whether natively the syscall sysnum, interrupted by sig, ends with EINTR rather than
+ * running again: when the app runs a handler for sig without SA_RESTART, or the
+ * syscall is one the kernel never restarts after a handler (-ERESTARTNOHAND,
+ * -ERESTART_RESTARTBLOCK or a plain -EINTR).  Stopped and continued with no handler,
+ * it runs again.  Unlike sysnum_is_not_restartable(), socket and IPC calls count as
+ * restartable: without a timeout they are.
+ */
+static bool
+app_signal_ends_syscall(thread_sig_info_t *info, int sig, int sysnum)
+{
+    kernel_sigaction_t *act = info->sighand->action[sig];
+    if (!DYNAMO_OPTION(restart_syscalls))
+        return true;
+    if (act == NULL || act->handler == (handler_t)SIG_DFL ||
+        act->handler == (handler_t)SIG_IGN)
+        return false;
+    if (!TESTANY(SA_RESTART, act->flags))
+        return true;
+    switch (sysnum) {
+    case SYS_pause:
+    case SYS_rt_sigsuspend:
+    case SYS_rt_sigtimedwait:
+    case SYS_nanosleep:
+    case SYS_clock_nanosleep:
+    case SYS_poll:
+    case SYS_ppoll:
+    case SYS_select:
+    case SYS_pselect6:
+    case SYS_epoll_wait:
+    case SYS_epoll_pwait:
+#    ifdef SYS_epoll_pwait2
+    case SYS_epoll_pwait2:
+#    endif
+        return true;
+    }
+    return false;
+}
+#endif
+
 /* Whether a signal the app is to get in this thread is pending: one it handles, or
  * whose default action is not to ignore it.  Natively only such a signal ends a
  * blocking syscall (os_restart_interrupted_syscall()).
@@ -9409,6 +9449,13 @@ receive_pending_signal(dcontext_t *dcontext)
                  * allowed to remove the front entry from info->sigpending[sig] and
                  * jump to d_r_dispatch.
                  */
+#if defined(LINUX) && defined(X86) && defined(X64)
+                /* Before the frame is built from the mcontext. */
+                if (!app_ignores_signal(info, sig)) {
+                    os_syscall_restart_cancel(
+                        dcontext, app_signal_ends_syscall(info, sig, dcontext->sys_num));
+                }
+#endif
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
                 free_pending_signal(info, sig);
