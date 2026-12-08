@@ -7086,8 +7086,7 @@ os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr)
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     if (!ostd->syscall_restarting || dcontext->next_tag != ostd->restart_pc)
         return;
-    LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "signal before restarted syscall %d: %s
-",
+    LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "signal before restarted syscall %d: %s\n",
         dcontext->sys_num, eintr ? "EINTR" : "restart after the handler");
     /* The app's timeout argument comes back, and the restart is over. */
     syscall_restart_post(dcontext);
