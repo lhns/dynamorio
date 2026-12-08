@@ -525,6 +525,8 @@ void
 os_syscall_eintr_pre_post(dcontext_t *dcontext);
 bool
 os_restart_interrupted_syscall(dcontext_t *dcontext);
+void
+os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr);
 bool
 os_syscall_may_block(dcontext_t *dcontext);
 bool

@@ -7038,8 +7038,32 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     MCXT_SYSNUM_REG(mc) = dcontext->sys_num;
     dcontext->asynch_target = pc;
     ostd->syscall_restarting = true;
+    ostd->restart_pc = pc;
     signal_forget_syscall_restart(dcontext);
     return true;
+}
+
+/* From receive_pending_signal(), before a signal the app gets is delivered.  If the
+ * thread has not yet gone back into a syscall os_restart_interrupted_syscall() set up
+ * to run again, natively the signal came during that syscall: it ends with EINTR
+ * (eintr), or runs again after the handler with the app's own arguments.  Without
+ * this the frame would return to the syscall instruction, and a sigsuspend or pause
+ * would sleep again past the signal meant to end it.
+ */
+void
+os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (!ostd->syscall_restarting || dcontext->next_tag != ostd->restart_pc)
+        return;
+    LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "signal before restarted syscall %d: %s\n",
+        dcontext->sys_num, eintr ? "EINTR" : "restart after the handler");
+    /* The app's timeout argument comes back, and the restart is over. */
+    syscall_restart_post(dcontext);
+    if (eintr) {
+        MCXT_SYSCALL_RES(get_mcontext(dcontext)) = (reg_t)-EINTR;
+        dcontext->next_tag = ostd->restart_pc + 2; /* After its syscall instruction. */
+    }
 }
 #endif
 

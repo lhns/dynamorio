@@ -230,6 +230,7 @@ typedef struct _os_thread_data_t {
      * first try, and the app's timeout argument replaced by what is left of it.
      */
     bool syscall_restarting;
+    app_pc restart_pc; /* The syscall instruction run again. */
     os_timespec_t syscall_start;
     int restart_param; /* The replaced argument's index plus 1 (0: none). */
     reg_t restart_param_value;
