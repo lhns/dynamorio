@@ -334,6 +334,11 @@ typedef struct rt_sigframe {
  * app stack, so that we can deliver to a client at a safe spot
  * in rt form.
  */
+/* Entries pending in a thread past which the app's instances of our suspend signal are
+ * held back in the kernel (suspend_backlog_block()).
+ */
+#define SUSPEND_BACKLOG 256
+
 typedef struct _sigpending_t {
     sigframe_rt_t rt_frame;
     /* i#182/PR 449996: we provide the faulting access address for SIGSEGV, etc. */
@@ -517,6 +522,14 @@ typedef struct _thread_sig_info_t {
     volatile bool kernel_mask_stale;
     /* "lock" to prevent interrupting signal from messing up sigpending array */
     bool accessing_sigpending;
+    /* Our suspend signal's backlog (suspend_backlog_block()): the app's mask blocks the
+     * signal only for the handler we delivered, whose sigreturn brings the mask back.
+     */
+    bool suspend_blocked_by_handler;
+    /* Between the release before an app syscall that can block and its end: no new
+     * block, which would keep the signal blocked while the thread sleeps.
+     */
+    bool suspend_backlog_in_syscall;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
     kernel_sigset_t receive_blocked;
