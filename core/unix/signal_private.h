@@ -443,6 +443,11 @@ typedef struct _sighand_info_t {
     volatile int held_seq;
     /* Threads between sigtimedwait_pre() and its post or skip. */
     volatile int num_waiters;
+    /* The app's instances of our suspend signal in the threads' pending lists (each
+     * thread's num_pending_suspend), atomic: with held_count[SUSPEND_SIGNAL], what the
+     * process holds of them, capped at the app's RLIMIT_SIGPENDING (app48_capped()).
+     */
+    volatile int num_pending_suspend;
 } sighand_info_t;
 
 typedef struct _thread_sig_info_t {
@@ -504,6 +509,8 @@ typedef struct _thread_sig_info_t {
     int num_staged;
     /* count of pending signals */
     int num_pending;
+    /* Of them, the app's instances of our suspend signal (sighand's num_pending_suspend). */
+    int num_pending_suspend;
     /* are the pending still on one special heap unit? */
     bool multiple_pending_units;
     /* Set by another thread's close of a signalfd of ours (sigfd_pipe_free()): what the
