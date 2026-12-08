@@ -2340,8 +2340,7 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
 #ifdef LINUX
     /* Lab only: a new thread that takes the lock after the group end was claimed. */
     if (dstack_in != NULL && os_group_ending())
-        print_file(STDERR, "@@VGE late init tid %d
-", (int)get_sys_thread_id());
+        print_file(STDERR, "@@VGE late init tid %d\n",(int)get_sys_thread_id());
 #endif
 
     /* XXX i#2611: during detach, there is a race where a thread can
