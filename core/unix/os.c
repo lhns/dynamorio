@@ -7045,7 +7045,9 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
         static int force_sig = -1;
         if (force_sig < 0) {
             const char *e = getenv("DR_FORCE_RESTART_SIG");
-            force_sig = e == NULL ? 0 : atoi(e);
+            force_sig = 0;
+            while (e != NULL && *e >= '0' && *e <= '9')
+                force_sig = force_sig * 10 + *e++ - '0';
         }
         if (force_sig > 0) {
             dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(),
