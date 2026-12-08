@@ -533,6 +533,8 @@ bool
 signal_interrupt_syscall_before_entry(dcontext_t *dcontext);
 void
 os_syscall_not_entered(dcontext_t *dcontext);
+void
+os_diag_ev(dcontext_t *dcontext, int ev, int sig, int a);
 bool
 is_signal_restorer_code(byte *pc, size_t *len);
 bool

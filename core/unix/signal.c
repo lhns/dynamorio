@@ -6367,6 +6367,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          (can_always_delay[sig] ||
           is_sys_kill(dcontext, pc, (byte *)sc->SC_XSP, &frame->info)))) {
         LOG(THREAD, LOG_ASYNCH, 1, "nested or exit-time signal %d\n", sig);
+        os_diag_ev(dcontext, 15, sig, ostd->processing_signal);
         ASSERT(ostd->processing_signal == 0 || sig == SUSPEND_SIGNAL || sig == SIGSEGV);
         ASSERT(can_always_delay[sig] ||
                is_sys_kill(dcontext, pc, (byte *)sc->SC_XSP, &frame->info));
@@ -6602,6 +6603,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                 sc->SC_XIP += syslen;
                 sc->SC_RETURN_REG = -EINTR;
                 pc = (byte *)sc->SC_XIP;
+                os_diag_ev(dcontext, 1, sig, process_held * 2 + reroute);
 #if defined(LINUX) && defined(X86) && defined(X64)
                 /* Our EINTR: unless the signal is delivered, the syscall runs again
                  * (os_restart_interrupted_syscall()).
@@ -6629,6 +6631,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                     "Signal %d before syscall %d entered (pc " PFX "): ending it\n", sig,
                     dcontext->sys_num, pc);
                 orig_retval_reg = end_syscall_before_entry(dcontext, ucxt);
+                os_diag_ev(dcontext, 2, sig, process_held);
                 pc = (byte *)sc->SC_XIP;
                 at_auto_restart_syscall = true;
             }
@@ -6947,6 +6950,16 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
         if (process_held && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
             ostd->syscall_eintr_staged = true;
+        if (process_held)
+            os_diag_ev(dcontext, 5, sig,
+                       get_at_syscall(dcontext) * 2 + ostd->syscall_eintr_by_us);
+        else if (reroute)
+            os_diag_ev(dcontext, 7, sig,
+                       atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]));
+        else if (blocked && get_at_syscall(dcontext))
+            os_diag_ev(dcontext, 14, sig, ostd->syscall_eintr_by_us);
+        else if (get_at_syscall(dcontext))
+            os_diag_ev(dcontext, 16, sig, ostd->syscall_eintr_by_us);
 #endif
     }
     ostd->processing_signal--;
@@ -7541,8 +7554,10 @@ main_signal_handler_C(byte *xsp)
      */
     if (dcontext != GLOBAL_DCONTEXT && get_at_syscall(dcontext) &&
         sc->SC_RETURN_REG == -EINTR &&
-        is_after_syscall_address(dcontext, (cache_pc)sc->SC_XIP))
+        is_after_syscall_address(dcontext, (cache_pc)sc->SC_XIP)) {
         ((os_thread_data_t *)dcontext->os_field)->syscall_eintr_by_us = true;
+        os_diag_ev(dcontext, 4, sig, 0);
+    }
 #endif
 
     LOG(THREAD, LOG_ASYNCH, level,
@@ -9273,6 +9288,7 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     mc->xax = (reg_t)-EINTR;
     os_syscall_not_entered(dcontext);
     ostd->syscall_eintr_by_us = true;
+    os_diag_ev(dcontext, 3, sig, for_wait);
     if (for_wait)
         return true;
     /* The handler's frame: with SA_RESTART, back at the syscall (the frame's registers
@@ -9469,6 +9485,7 @@ receive_pending_signal(dcontext_t *dcontext)
                         dcontext, app_signal_ends_syscall(info, sig, dcontext->sys_num));
                 }
 #endif
+                os_diag_ev(dcontext, 13, sig, dcontext->sys_num);
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
                 free_pending_signal(info, sig);

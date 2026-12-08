@@ -226,6 +226,9 @@ typedef struct _os_thread_data_t {
      * gets no signal for it (os_restart_interrupted_syscall()).
      */
     bool syscall_eintr_by_us;
+    /* diag-eintr0: a ring of EINTR events. */
+    int diag_n;
+    struct { short ev, sig; int a; } diag[64];
     /* A process-wide instance staged for the process (process_held_move()) ended it:
      * natively a signal every thread blocks never wakes a syscall, so it runs again
      * whatever its kind, as with SA_RESTART.

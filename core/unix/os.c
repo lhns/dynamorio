@@ -6859,12 +6859,42 @@ os_syscall_not_entered(dcontext_t *dcontext)
         safe_write_ex(rem, sizeof(req), &req, NULL);
 }
 
+void
+os_diag_ev(dcontext_t *dcontext, int ev, int sig, int a)
+{
+    if (dcontext == NULL || dcontext == GLOBAL_DCONTEXT || dcontext->os_field == NULL)
+        return;
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    int i = ostd->diag_n++ & 63;
+    ostd->diag[i].ev = (short)ev;
+    ostd->diag[i].sig = (short)sig;
+    ostd->diag[i].a = a;
+}
+
+static void
+diag_dump(dcontext_t *dcontext, int reason)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    char buf[2048];
+    int len = snprintf(buf, sizeof(buf), "DIAG tid %d sys %d read EINTR reason %d n %d:",
+                       (int)get_sys_thread_id(), dcontext->sys_num, reason, ostd->diag_n);
+    int start = ostd->diag_n > 64 ? ostd->diag_n - 64 : 0;
+    for (int k = start; k < ostd->diag_n && len < (int)sizeof(buf) - 32; k++) {
+        int i = k & 63;
+        len += snprintf(buf + len, sizeof(buf) - len, " %d(%d,%d)", ostd->diag[i].ev,
+                        ostd->diag[i].sig, ostd->diag[i].a);
+    }
+    buf[sizeof(buf) - 1] = 0;
+    print_file(STDERR, "%s\n", buf);
+}
+
 /* From pre_system_call(): a new syscall, or the restart of one. */
 static void
 syscall_restart_pre(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     int param, clock;
+    os_diag_ev(dcontext, 12, dcontext->sys_num, ostd->syscall_restarting);
     ostd->syscall_eintr_by_us = false;
     ostd->syscall_eintr_staged = false;
     ostd->syscall_eintr_for_app = false;
@@ -7009,6 +7039,7 @@ os_syscall_eintr_pre_post(dcontext_t *dcontext)
     if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext)) {
         ostd->syscall_eintr_by_us = false;
         ostd->syscall_eintr_for_app = true;
+        os_diag_ev(dcontext, 8, 0, 0);
     }
 }
 
@@ -7029,10 +7060,16 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     int param, clock, kind;
     bool staged = ostd->syscall_eintr_staged;
     bool for_app = ostd->syscall_eintr_for_app;
+    bool diag_read = dcontext->sys_num == SYS_read &&
+        (ptr_int_t)MCXT_SYSCALL_RES(mc) == -EINTR;
     ostd->syscall_eintr_for_app = false;
     ostd->eintr_pc = NULL;
-    if (!ostd->syscall_eintr_by_us && !for_app)
+    if (!ostd->syscall_eintr_by_us && !for_app) {
+        os_diag_ev(dcontext, 9, 0, 6);
+        if (diag_read)
+            diag_dump(dcontext, 6);
         return false;
+    }
     ostd->syscall_eintr_by_us = false;
     ostd->syscall_eintr_staged = false;
     /* A staged instance restarts any syscall: a socket read with SO_RCVTIMEO then
@@ -7040,15 +7077,30 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
      * blocked in every thread, could stretch.
      */
     if ((ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR || dcontext->sys_was_int ||
-        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num)))
-        return false;
-    /* The app's own syscall instruction. */
-    if (!d_r_safe_read(pc, sizeof(insn), insn) || insn[0] != 0x0f || insn[1] != 0x05)
-        return false;
-    if (for_app || signal_app_delivery_pending(dcontext)) {
-        ostd->eintr_pc = pc;
+        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num))) {
+        int r = (ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR ? 1
+            : dcontext->sys_was_int                       ? 2
+                                                          : 3;
+        os_diag_ev(dcontext, 9, staged, r);
+        if (diag_read)
+            diag_dump(dcontext, r);
         return false;
     }
+    /* The app's own syscall instruction. */
+    if (!d_r_safe_read(pc, sizeof(insn), insn) || insn[0] != 0x0f || insn[1] != 0x05) {
+        os_diag_ev(dcontext, 9, staged, 4);
+        if (diag_read)
+            diag_dump(dcontext, 4);
+        return false;
+    }
+    if (for_app || signal_app_delivery_pending(dcontext)) {
+        ostd->eintr_pc = pc;
+        os_diag_ev(dcontext, 9, staged, for_app ? 5 : 7);
+        if (diag_read)
+            diag_dump(dcontext, for_app ? 5 : 7);
+        return false;
+    }
+    os_diag_ev(dcontext, 9, staged, 0);
     kind = syscall_relative_timeout(dcontext, &param, &clock);
     if (kind != TIMEOUT_NONE) {
         os_timespec_t now, req;
@@ -7102,6 +7154,7 @@ os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr)
     if (ostd->eintr_pc != NULL) {
         app_pc pc = ostd->eintr_pc;
         ostd->eintr_pc = NULL;
+        os_diag_ev(dcontext, 10, eintr, dcontext->next_tag == pc + 2);
         if (!eintr && dcontext->next_tag == pc + 2) {
             LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2,
                 "signal for our EINTR of syscall %d: restart after the handler\n",
@@ -7113,6 +7166,7 @@ os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr)
     }
     if (!ostd->syscall_restarting || dcontext->next_tag != ostd->restart_pc)
         return;
+    os_diag_ev(dcontext, 11, eintr, 0);
     LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "signal before restarted syscall %d: %s\n",
         dcontext->sys_num, eintr ? "EINTR" : "restart after the handler");
     /* The app's timeout argument comes back, and the restart is over. */
