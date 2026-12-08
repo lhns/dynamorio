@@ -327,6 +327,12 @@ static void
 overflow_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
 
 static void
+suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
+
+static void
+suspend_backlog_release_if_app_blocks(thread_sig_info_t *info);
+
+static void
 execute_native_handler(dcontext_t *dcontext, int sig, sigframe_rt_t *our_frame,
                        byte *cur_xsp);
 
@@ -3141,6 +3147,7 @@ replace_blocked(thread_sig_info_t *info, kernel_sigset_t *mask, bool emulated_on
 {
     kernel_sigset_t set;
     ASSERT(OWN_MUTEX(&info->sigblocked_lock));
+    info->suspend_blocked_by_handler = false;
     if (emulated_only)
         kernel_sigemptyset(&set);
     else
@@ -3177,6 +3184,9 @@ set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
                 !kernel_sigismember(&info->app_sigblocked, i)) {
                 ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
                 kernel_sigaddset(&info->app_sigblocked, i);
+                /* Only a handler's delivery ORs in a mask. */
+                if (i == SUSPEND_SIGNAL)
+                    info->suspend_blocked_by_handler = true;
             }
         }
     }
@@ -3860,6 +3870,7 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
      * in_app_handler is best-effort in any case.
      */
     info->in_app_handler = false;
+    info->suspend_blocked_by_handler = false;
 
     /* Some code uses this syscall to check whether the given address is
      * readable. E.g.
@@ -6852,6 +6863,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             ASSERT(sig > 0 && sig <= MAX_SIGNUM);
             info->num_pending++;
             overflow_block(info, sig, ucxt);
+            suspend_backlog_block(info, sig, ucxt);
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
                 info->multiple_pending_units = true;
@@ -9323,11 +9335,140 @@ receive_unblock(thread_sig_info_t *info)
     kernel_sigemptyset(&info->receive_blocked);
     bool half_empty = info->num_pending <= DYNAMO_OPTION(max_pending_signals) / 2;
     for (int sig = 1; sig <= MAX_SIGNUM; sig++) {
-        if (kernel_sigismember(&info->overflow_blocked, sig) &&
-            (half_empty || info->sigpending[sig] == NULL))
+        if (!kernel_sigismember(&info->overflow_blocked, sig))
+            continue;
+        /* Our suspend signal's backlog (suspend_backlog_block()) is down to half. */
+        bool drained = sig == SUSPEND_SIGNAL ? info->num_pending <= SUSPEND_BACKLOG / 2
+                                             : half_empty || info->sigpending[sig] == NULL;
+        if (drained)
             kernel_sigdelset(&info->overflow_blocked, sig);
     }
     kernel_mask_apply(info);
+}
+
+/* The app's instances of our suspend signal, past SUSPEND_BACKLOG pending here, are
+ * held back in the kernel: blocked in the interrupted context's mask, as
+ * overflow_block() does for other signals.  We keep that signal unblocked, as we suspend
+ * threads with it, so the kernel hands every instance to our handler at once and never
+ * makes the sender wait, as natively at RLIMIT_SIGPENDING: a thread flooded with them
+ * spends all its time on them and never gets back to its own code.  Blocked, the kernel
+ * holds further instances or gives them to another thread.  The block is undone when the
+ * backlog is down to half (receive_unblock()), and, as a thread that may wait must take
+ * our suspend, before a syscall that can block and before DR waits
+ * (signal_suspend_backlog_release()).  Not while the app blocks the signal, as its
+ * entries would not drain, unless only for the handler we delivered (its sigreturn
+ * restores the mask, suspend_backlog_release_if_app_blocks()); a siglongjmp out of it
+ * goes through sigprocmask, a release.  Not between that release and the syscall's end
+ * either: the thread would sleep with the signal blocked.  What is left: a handler of
+ * the signal that never returns and makes no syscall keeps it blocked.
+ */
+static void
+suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
+{
+    if (sig != SUSPEND_SIGNAL || info->num_pending < SUSPEND_BACKLOG ||
+        info->suspend_backlog_in_syscall ||
+        (kernel_sigismember(&info->app_sigblocked, sig) &&
+         !info->suspend_blocked_by_handler) ||
+        kernel_sigismember(SIGMASK_FROM_UCXT(ucxt), sig))
+        return;
+    kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
+    kernel_sigaddset(&info->overflow_blocked, sig);
+}
+
+/* A sigreturn to a context that blocks our suspend signal: the app's instances pending
+ * here no longer drain, so the kernel must give the signal to us again.  A handler's own
+ * mask (the signal blocked while its handler runs) does not undo the block: its
+ * sigreturn brings the mask back.
+ */
+static void
+suspend_backlog_release_if_app_blocks(thread_sig_info_t *info)
+{
+    if (kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) &&
+        kernel_sigismember(&info->app_sigblocked, SUSPEND_SIGNAL)) {
+        kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+        kernel_mask_apply(info);
+    }
+}
+
+/* Syscalls that never wait for an event: a thread holding back our suspend signal
+ * (suspend_backlog_block()) keeps it blocked across them.
+ */
+static bool
+syscall_cannot_block(int sysnum)
+{
+#ifdef LINUX
+    switch (sysnum) {
+    case SYS_rt_sigreturn:
+    case SYS_rt_sigaction:
+    case SYS_rt_sigpending:
+    case SYS_sigaltstack:
+    case SYS_getpid:
+    case SYS_gettid:
+    case SYS_getppid:
+    case SYS_kill:
+    case SYS_tkill:
+    case SYS_tgkill:
+    case SYS_rt_sigqueueinfo:
+    case SYS_rt_tgsigqueueinfo:
+    case SYS_mmap:
+    case SYS_munmap:
+    case SYS_mprotect:
+    case SYS_madvise:
+    case SYS_mremap:
+    case SYS_brk:
+    case SYS_clock_gettime:
+    case SYS_gettimeofday:
+    case SYS_getrusage:
+    case SYS_sched_yield:
+    case SYS_sched_getaffinity:
+    case SYS_set_robust_list:
+    case SYS_set_tid_address:
+    case SYS_getcpu:
+    case SYS_prctl:
+#    ifdef SYS_arch_prctl
+    case SYS_arch_prctl:
+#    endif
+#    ifdef SYS_rseq
+    case SYS_rseq:
+#    endif
+        return true;
+    }
+#endif
+    return false;
+}
+
+/* The thread is about to wait: in an app syscall (sysnum; -1 for a DR wait) that can
+ * block, a DR lock or event, a yield or a sleep.  It must be able to take our suspend
+ * there, so the app's instances of the signal are let in again.
+ */
+void
+signal_suspend_backlog_release(int sysnum)
+{
+    /* Not in standalone use (a tool linking DR), where there are no app threads. */
+    if (standalone_library || !dynamo_initialized)
+        return;
+    dcontext_t *dcontext = get_thread_private_dcontext();
+    if (dcontext == NULL || dcontext->signal_field == NULL)
+        return;
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (sysnum >= 0) {
+        if (syscall_cannot_block(sysnum))
+            return;
+        info->suspend_backlog_in_syscall = true;
+    }
+    if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
+        return;
+    kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+    kernel_mask_apply(info);
+}
+
+/* The app's syscall has ended (post_system_call()); dispatch clears it too. */
+void
+signal_suspend_backlog_syscall_end(dcontext_t *dcontext)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    if (info != NULL)
+        info->suspend_backlog_in_syscall = false;
 }
 
 /* Near max_pending_signals the pending list would need a new heap unit, which is
@@ -9380,6 +9521,7 @@ receive_pending_signal(dcontext_t *dcontext)
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int sig;
     LOG(THREAD, LOG_ASYNCH, 3, "receive_pending_signal\n");
+    info->suspend_backlog_in_syscall = false;
     if (info->interrupted != NULL) {
         relink_interrupted_fragment(dcontext, info);
     }
@@ -9614,6 +9756,7 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
 
         /* Discard blocked signals, re-set from prev mask stored in frame. */
         set_blocked_and_sync(dcontext, SIGMASK_FROM_UCXT(ucxt), true /*absolute*/);
+        suspend_backlog_release_if_app_blocks(info);
         /* As set by set_blocked_and_sync(). */
         kernel_mask_compute(info, &our_mask);
         /* Restore DR's so sigreturn syscall won't change it. */
@@ -9652,6 +9795,7 @@ handle_sigreturn(dcontext_t *dcontext, void *ucxt_param, int style)
         ucxt = &frame->uc; /* we leave ucxt NULL for x86: not needed there */
 #    endif
         set_blocked_and_sync(dcontext, &prevset, true /*absolute*/);
+        suspend_backlog_release_if_app_blocks(info);
         /* As set by set_blocked_and_sync(). */
         kernel_mask_compute(info, &our_mask);
         /* Restore DR's so sigreturn syscall won't change it. */
