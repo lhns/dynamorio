@@ -63,6 +63,7 @@
 #    include <linux/sched.h>
 #endif
 
+#include <sys/resource.h> /* RLIMIT_SIGPENDING */
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -692,6 +693,15 @@ check_pending(thread_sig_info_t *info, int sig)
     ASSERT(info->sigpending_tail[sig] == last);
     ASSERT(info->num_restart == restart);
 }
+
+static void
+check_pending_suspend(thread_sig_info_t *info)
+{
+    int n = 0;
+    for (sigpending_t *p = info->sigpending[SUSPEND_SIGNAL]; p != NULL; p = p->next)
+        n++;
+    ASSERT(n == info->num_pending_suspend);
+}
 #    define CHECK_PENDING(info, sig) check_pending(info, sig)
 #else
 #    define CHECK_PENDING(info, sig) ((void)0)
@@ -725,7 +735,44 @@ pending_move_head_to_tail(thread_sig_info_t *info, int sig)
     CHECK_PENDING(info, sig);
 }
 
-/* The caller frees the entry and counts it out of info->num_pending. */
+/* The app's RLIMIT_SIGPENDING at init: the most instances of our suspend signal that
+ * the process holds for the app (app48_capped()).  INT_MAX for none.
+ */
+static int app48_cap = INT_MAX;
+
+/* Whether the process holds as many of the app's instances of our suspend signal as
+ * the app's RLIMIT_SIGPENDING allows.  We keep that signal unblocked in the kernel, so
+ * the kernel does not refuse one to the sender as it would natively, and a flood would
+ * grow our lists until memory runs out.  Past the cap a new instance is dropped at
+ * receipt, the closest to the sender's EAGAIN.  Natively the limit counts every signal
+ * queued for the user; here only these, so it is never tighter.  A later setrlimit by
+ * the app is not seen.
+ */
+static bool
+app48_capped(thread_sig_info_t *info)
+{
+    return atomic_aligned_read_int(&info->sighand->num_pending_suspend) +
+        info->sighand->held_count[SUSPEND_SIGNAL] >=
+        app48_cap;
+}
+
+/* Counts an entry of sig into (delta 1) or out of (-1) info->num_pending, and, for the
+ * app's suspend signal, the process's count of them (app48_capped()).  Our handler
+ * calls it too: atomic, no lock.
+ */
+static void
+pending_count(thread_sig_info_t *info, int sig, int delta)
+{
+    info->num_pending += delta;
+    if (sig == SUSPEND_SIGNAL) {
+        info->num_pending_suspend += delta;
+        ATOMIC_ADD(int, info->sighand->num_pending_suspend, delta);
+    }
+}
+
+/* The caller frees the entry and counts it out of info->num_pending
+ * (pending_count()).
+ */
 static sigpending_t *
 pending_pop_head(thread_sig_info_t *info, int sig)
 {
@@ -766,7 +813,7 @@ static void
 free_pending_signal(thread_sig_info_t *info, int sig)
 {
     special_heap_free(info->sigheap, pending_pop_head(info, sig));
-    info->num_pending--;
+    pending_count(info, sig, -1);
 }
 
 /* Puts one instance back in the kernel's queue for this thread, blocked there. */
@@ -831,7 +878,7 @@ kernel_hold_transition(thread_sig_info_t *info, kernel_sigset_t *newly)
                 kernel_requeue(sig, &p->rt_frame.info);
             first = false;
             special_heap_free(info->sigheap, p);
-            info->num_pending--;
+            pending_count(info, sig, -1);
         }
         for (int i = 0; i < ndrained; i++)
             kernel_requeue(sig, &drained[i]);
@@ -1001,6 +1048,14 @@ d_r_signal_init(void)
      */
     if (standalone_library)
         return;
+
+#ifdef RLIMIT_SIGPENDING
+    struct rlimit sigpending_limit;
+    if (dynamorio_syscall(IF_X64_ELSE(SYS_getrlimit, SYS_ugetrlimit), 2,
+                          RLIMIT_SIGPENDING, &sigpending_limit) == 0 &&
+        sigpending_limit.rlim_cur < (rlim_t)INT_MAX)
+        app48_cap = (int)sigpending_limit.rlim_cur;
+#endif
 
     /* Set up a handler for safe_read (or other fault detection) during
      * DR init before thread is initialized.  We must do this *after* signal_arch_init()
@@ -2062,6 +2117,9 @@ signal_fork_init(dcontext_t *dcontext)
         }
         info->num_pending = 0;
     }
+    /* The parent's other threads' instances are not the child's. */
+    info->num_pending_suspend = 0;
+    info->sighand->num_pending_suspend = 0;
     if (INTERNAL_OPTION(profile_pcs)) {
         pcprofile_fork_init(dcontext);
     }
@@ -2299,6 +2357,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         info->sigpending_tail[i] = NULL;
     }
     info->num_pending = 0;
+    ATOMIC_ADD(int, info->sighand->num_pending_suspend, -info->num_pending_suspend);
+    info->num_pending_suspend = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
         while (held[i] != NULL) {
@@ -3558,7 +3618,7 @@ process_held_move(dcontext_t *dcontext, bool own_initexit)
                 nodes[n]->seq = p->seq;
                 n++;
                 special_heap_free(info->sigheap, p);
-                info->num_pending--;
+                pending_count(info, sig, -1);
                 p = next;
             }
             CHECK_PENDING(info, sig);
@@ -6368,6 +6428,15 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         SYSLOG_INTERNAL_WARNING_ONCE("dropping nested/exit-time signal");
         return;
     }
+    if (sig == SUSPEND_SIGNAL && app48_capped(info)) {
+        /* Natively the kernel would have refused it to the sender (EAGAIN). */
+        LOG(THREAD, LOG_ASYNCH, 2, "app's signal %d past RLIMIT_SIGPENDING: dropped\n",
+            sig);
+        STATS_INC(num_signals_dropped);
+        SYSLOG_INTERNAL_WARNING_ONCE("dropping the app's suspend signal past its "
+                                     "RLIMIT_SIGPENDING");
+        return;
+    }
     ostd->processing_signal++; /* no need for atomicity: thread-private */
 
     /* First, check whether blocked, before we restore for sigsuspend (i#1340). */
@@ -6838,7 +6907,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                      */
                     if (info->sigpending[sig]->use_sigcontext) {
                         special_heap_free(info->sigheap, pending_pop_second(info, sig));
-                        info->num_pending--;
+                        pending_count(info, sig, -1);
                     } else
                         free_pending_signal(info, sig);
                     LOG(THREAD, LOG_ASYNCH, 2, "3rd pending alarm %d => dropping 2nd\n",
@@ -6850,7 +6919,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             /* special heap alloc always uses sizeof(sigpending_t) blocks */
             pend = special_heap_alloc(info->sigheap);
             ASSERT(sig > 0 && sig <= MAX_SIGNUM);
-            info->num_pending++;
+            pending_count(info, sig, 1);
             overflow_block(info, sig, ucxt);
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
@@ -9396,6 +9465,7 @@ receive_pending_signal(dcontext_t *dcontext)
     info->accessing_sigpending = true;
     /* barrier to prevent compiler from moving the above write below the loop */
     __asm__ __volatile__("" : : : "memory");
+    DODEBUG(check_pending_suspend(info););
     if (!info->multiple_pending_units &&
         info->num_pending + 2 >= DYNAMO_OPTION(max_pending_signals)) {
         /* We're close to the limit: proactively get a new unit while it's safe
