@@ -6867,6 +6867,8 @@ syscall_restart_pre(dcontext_t *dcontext)
     int param, clock;
     ostd->syscall_eintr_by_us = false;
     ostd->syscall_eintr_staged = false;
+    ostd->syscall_eintr_for_app = false;
+    ostd->eintr_pc = NULL;
     if (ostd->syscall_restarting)
         return; /* The first try's start stays. */
     if (syscall_relative_timeout(dcontext, &param, &clock) != TIMEOUT_NONE)
@@ -7004,14 +7006,18 @@ os_syscall_eintr_pre_post(dcontext_t *dcontext)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
     sigtimedwait_post(dcontext);
-    if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext))
+    if (ostd->syscall_eintr_by_us && signal_app_delivery_pending(dcontext)) {
         ostd->syscall_eintr_by_us = false;
+        ostd->syscall_eintr_for_app = true;
+    }
 }
 
 /* From handle_post_system_call(), with dcontext->asynch_target the pc after the
  * syscall: sets up the syscall to run again if our handler ended it with EINTR and no
  * signal of the app's is to be delivered for it, under the syscall's mask
- * (os_syscall_eintr_pre_post()) or the app's again.
+ * (os_syscall_eintr_pre_post()) or the app's again.  If one is, it is the signal that
+ * natively interrupted the syscall: its delivery decides whether the syscall ends
+ * with EINTR or runs again (os_syscall_restart_cancel()).
  */
 bool
 os_restart_interrupted_syscall(dcontext_t *dcontext)
@@ -7022,7 +7028,10 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
     app_pc pc = dcontext->asynch_target - 2;
     int param, clock, kind;
     bool staged = ostd->syscall_eintr_staged;
-    if (!ostd->syscall_eintr_by_us)
+    bool for_app = ostd->syscall_eintr_for_app;
+    ostd->syscall_eintr_for_app = false;
+    ostd->eintr_pc = NULL;
+    if (!ostd->syscall_eintr_by_us && !for_app)
         return false;
     ostd->syscall_eintr_by_us = false;
     ostd->syscall_eintr_staged = false;
@@ -7031,12 +7040,15 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
      * blocked in every thread, could stretch.
      */
     if ((ptr_int_t)MCXT_SYSCALL_RES(mc) != -EINTR || dcontext->sys_was_int ||
-        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num)) ||
-        signal_app_delivery_pending(dcontext))
+        (!staged && !syscall_restart_keeps_timing(dcontext->sys_num)))
         return false;
     /* The app's own syscall instruction. */
     if (!d_r_safe_read(pc, sizeof(insn), insn) || insn[0] != 0x0f || insn[1] != 0x05)
         return false;
+    if (for_app || signal_app_delivery_pending(dcontext)) {
+        ostd->eintr_pc = pc;
+        return false;
+    }
     kind = syscall_relative_timeout(dcontext, &param, &clock);
     if (kind != TIMEOUT_NONE) {
         os_timespec_t now, req;
@@ -7079,11 +7091,26 @@ os_restart_interrupted_syscall(dcontext_t *dcontext)
  * (eintr), or runs again after the handler with the app's own arguments.  Without
  * this the frame would return to the syscall instruction, and a sigsuspend or pause
  * would sleep again past the signal meant to end it.
+ * Likewise for a syscall our EINTR ended while this signal was already to be
+ * delivered (eintr_pc): without this a read whose handler has SA_RESTART returned
+ * EINTR.
  */
 void
 os_syscall_restart_cancel(dcontext_t *dcontext, bool eintr)
 {
     os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (ostd->eintr_pc != NULL) {
+        app_pc pc = ostd->eintr_pc;
+        ostd->eintr_pc = NULL;
+        if (!eintr && dcontext->next_tag == pc + 2) {
+            LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2,
+                "signal for our EINTR of syscall %d: restart after the handler\n",
+                dcontext->sys_num);
+            MCXT_SYSNUM_REG(get_mcontext(dcontext)) = dcontext->sys_num;
+            dcontext->next_tag = pc;
+        }
+        return;
+    }
     if (!ostd->syscall_restarting || dcontext->next_tag != ostd->restart_pc)
         return;
     LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, 2, "signal before restarted syscall %d: %s\n",
