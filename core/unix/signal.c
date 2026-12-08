@@ -9267,9 +9267,13 @@ signal_interrupt_syscall_before_entry(dcontext_t *dcontext)
     if (for_wait)
         return true;
     /* The handler's frame: with SA_RESTART, back at the syscall (the frame's registers
-     * are the mcontext's, adjust_syscall_for_restart()'s are the kernel's). */
+     * are the mcontext's, adjust_syscall_for_restart()'s are the kernel's), unless the
+     * kernel never restarts the syscall after a handler: a sigsuspend would sleep again
+     * past the signal meant to end it.
+     */
     kernel_sigaction_t *act = info->sighand->action[sig];
-    if ((act == NULL || TESTANY(SA_RESTART, act->flags)) && DYNAMO_OPTION(restart_syscalls)) {
+    if ((act == NULL || TESTANY(SA_RESTART, act->flags)) &&
+        !app_signal_ends_syscall(info, sig, dcontext->sys_num)) {
         kernel_ucontext_t *uc = get_ucontext_from_rt_frame(&pend->rt_frame);
         sigcontext_t *sc = SIGCXT_FROM_UCXT(uc);
         mcontext_to_ucontext(uc, mc);
