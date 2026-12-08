@@ -3129,36 +3129,55 @@ handle_sigaltstack(dcontext_t *dcontext, const stack_t *stack, stack_t *old_stac
  * PR 304708: we now intercept all signals.
  */
 
-/* Caller must hold info->sigblocked_lock. */
+/* Replaces the app's mask with mask, which holds only signals we emulate the mask of
+ * when emulated_only.  threads_unmasked changes only for the signals whose state
+ * changes: another thread's handler reads it without a lock, and a signal blocked
+ * before and after must never count as unmasked in between, or a process-wide
+ * instance is taken for a reroute (record_pending_signal()).
+ * Caller must hold info->sigblocked_lock.
+ */
 static void
-clear_blocked(dcontext_t *dcontext, thread_sig_info_t *info)
+replace_blocked(thread_sig_info_t *info, kernel_sigset_t *mask, bool emulated_only)
 {
+    kernel_sigset_t set;
     ASSERT(OWN_MUTEX(&info->sigblocked_lock));
+    if (emulated_only)
+        kernel_sigemptyset(&set);
+    else
+        set = *mask;
     for (int i = 1; i <= MAX_SIGNUM; i++) {
         if (!EMULATE_SIGMASK(info, i))
             continue;
-        if (kernel_sigismember(&info->app_sigblocked, i))
+        bool now = kernel_sigismember(mask, i);
+        if (now)
+            kernel_sigaddset(&set, i);
+        if (kernel_sigismember(&info->app_sigblocked, i) == now)
+            continue;
+        if (now)
+            ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
+        else
             ATOMIC_INC(int, info->sighand->threads_unmasked[i]);
     }
-    kernel_sigemptyset(&info->app_sigblocked);
+    info->app_sigblocked = set;
 }
 
 static void
 set_blocked(dcontext_t *dcontext, kernel_sigset_t *set, bool absolute)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
-    int i;
     d_r_mutex_lock(&info->sigblocked_lock);
-    if (absolute) {
-        /* discard current blocked signals, re-set from new mask */
-        clear_blocked(dcontext, info);
-    } /* else, OR in the new set */
-    for (i = 1; i <= MAX_SIGNUM; i++) {
-        if (!EMULATE_SIGMASK(info, i))
-            continue;
-        if (kernel_sigismember(set, i) && !kernel_sigismember(&info->app_sigblocked, i)) {
-            ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
-            kernel_sigaddset(&info->app_sigblocked, i);
+    if (absolute)
+        replace_blocked(info, set, true);
+    else {
+        /* OR in the new set. */
+        for (int i = 1; i <= MAX_SIGNUM; i++) {
+            if (!EMULATE_SIGMASK(info, i))
+                continue;
+            if (kernel_sigismember(set, i) &&
+                !kernel_sigismember(&info->app_sigblocked, i)) {
+                ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
+                kernel_sigaddset(&info->app_sigblocked, i);
+            }
         }
     }
 #ifdef DEBUG
@@ -3772,16 +3791,10 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
     } else {
         /* Normally we get here just once at takeover, but if we have threads
          * going native we don't consider them unmasked as we can't rely on their
-         * mask not changing: so we undo their counts when they come back here and
-         * redo with the latest blocked signals (unblock_all_signals() sets
-         * app_sigblocked to a new absolute set).
+         * mask not changing: so their counts follow the latest blocked signals when
+         * they come back here (unblock_all_signals() sets app_sigblocked to a new
+         * absolute set), by what changed (replace_blocked()).
          */
-        for (int i = 1; i <= MAX_SIGNUM; i++) {
-            if (!EMULATE_SIGMASK(info, i))
-                continue;
-            if (kernel_sigismember(&info->app_sigblocked, i))
-                ATOMIC_INC(int, info->sighand->threads_unmasked[i]);
-        }
         d_r_mutex_lock(&info->sigblocked_lock);
         /* The mask we found goes straight to the one we hold for the app: no moment
          * with every signal unblocked, in which one the app blocks would reach DR.  An
@@ -3791,18 +3804,13 @@ signal_swap_mask(dcontext_t *dcontext, bool to_app)
         if (info->app_mask_inherited)
             info->app_mask_inherited = false;
         else {
-            sigprocmask_syscall(SIG_SETMASK, NULL, &info->app_sigblocked,
-                                sizeof(info->app_sigblocked));
+            kernel_sigset_t found;
+            sigprocmask_syscall(SIG_SETMASK, NULL, &found, sizeof(found));
+            replace_blocked(info, &found, false);
         }
         kernel_sigemptyset(&info->kernel_held);
         kernel_mask_apply(info);
         d_r_mutex_unlock(&info->sigblocked_lock);
-        for (int i = 1; i <= MAX_SIGNUM; i++) {
-            if (!EMULATE_SIGMASK(info, i))
-                continue;
-            if (kernel_sigismember(&info->app_sigblocked, i))
-                ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
-        }
         DOLOG(2, LOG_ASYNCH, {
             LOG(THREAD, LOG_ASYNCH, 2, "thread %d's initial app signal mask:\n",
                 d_r_get_thread_id());
@@ -3934,16 +3942,11 @@ handle_sigprocmask(dcontext_t *dcontext, int how, kernel_sigset_t *app_set,
             }
         } else if (how == SIG_SETMASK) {
             /* The set of blocked signals is set to the argument set. */
-            clear_blocked(dcontext, info);
+            replace_blocked(info, &safe_set, true);
             for (i = 1; i <= MAX_SIGNUM; i++) {
-                if (!EMULATE_SIGMASK(info, i))
-                    continue;
-                if (kernel_sigismember(&safe_set, i)) {
-                    ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
-                    kernel_sigaddset(&info->app_sigblocked, i);
-                    if (execute_syscall)
-                        kernel_sigdelset(app_set, i);
-                }
+                if (execute_syscall && EMULATE_SIGMASK(info, i) &&
+                    kernel_sigismember(&safe_set, i))
+                    kernel_sigdelset(app_set, i);
             }
         }
 #ifdef DEBUG
@@ -4051,19 +4054,12 @@ void
 handle_sigsuspend(dcontext_t *dcontext, kernel_sigset_t *set, size_t sigsetsize)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
-    int i;
     ASSERT(set != NULL);
     LOG(THREAD, LOG_ASYNCH, 2, "handle_sigsuspend\n");
     info->in_sigsuspend = true;
     info->app_sigblocked_save = info->app_sigblocked;
     d_r_mutex_lock(&info->sigblocked_lock);
-    clear_blocked(dcontext, info);
-    for (i = 1; i <= MAX_SIGNUM; i++) {
-        if (EMULATE_SIGMASK(info, i) && kernel_sigismember(set, i)) {
-            ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
-            kernel_sigaddset(&info->app_sigblocked, i);
-        }
-    }
+    replace_blocked(info, set, true);
     /* The kernel waits with what it holds for the app under the temporary mask: what
      * that unblocks ends the wait, as natively.  Its own mask is restored when the wait
      * ends.
@@ -4090,13 +4086,7 @@ terminate_sigsuspend(dcontext_t *dcontext, thread_sig_info_t *info,
      * old blocked set.
      */
     d_r_mutex_lock(&info->sigblocked_lock);
-    clear_blocked(dcontext, info);
-    info->app_sigblocked = info->app_sigblocked_save;
-    for (int i = 1; i <= MAX_SIGNUM; i++) {
-        if (EMULATE_SIGMASK(info, i) && kernel_sigismember(&info->app_sigblocked, i)) {
-            ATOMIC_DEC(int, info->sighand->threads_unmasked[i]);
-        }
-    }
+    replace_blocked(info, &info->app_sigblocked_save, false);
     info->in_sigsuspend = false;
     /* Update the set to restore to post-signal-delivery. */
     kernel_mask_to_frame(info, ucxt);
@@ -6901,10 +6891,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             copy_frame_to_pending(dcontext, sig, frame, access_address);
 
             /* i#1145: check whether we should auto-restart an interrupted syscall.
-             * Not for a staged entry, never delivered here: our EINTR restarts it
-             * (os_restart_interrupted_syscall()).
+             * Not for a signal this thread blocks (staged or rerouted), never
+             * delivered here: our EINTR restarts it (os_restart_interrupted_syscall()).
              */
-            if (at_auto_restart_syscall && !process_held) {
+            if (at_auto_restart_syscall && !reroute) {
                 /* Adjust the pending frame to restart the syscall, if applicable */
                 sigframe_rt_t *frame = &(info->sigpending[sig]->rt_frame);
                 sigcontext_t *sc_pend = get_sigcontext_from_rt_frame(frame);
@@ -6942,11 +6932,13 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         if (!blocked && dcontext->signals_pending == 0)
             dcontext->signals_pending = 1;
 #if defined(LINUX) && defined(X86) && defined(X64)
-        /* It ended a blocking syscall (our EINTR, or the kernel's): that syscall runs
-         * again whatever its kind (os_restart_interrupted_syscall()).
+        /* A signal this thread blocks, staged for the process or rerouted to a thread
+         * that does not, ended a blocking syscall (our EINTR, or the kernel's):
+         * natively it would not have, so that syscall runs again whatever its kind
+         * (os_restart_interrupted_syscall()).
          */
-        if (process_held && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
-            ostd->syscall_eintr_staged = true;
+        if (reroute && get_at_syscall(dcontext) && ostd->syscall_eintr_by_us)
+            ostd->syscall_eintr_blocked = true;
 #endif
     }
     ostd->processing_signal--;
