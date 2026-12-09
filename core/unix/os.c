@@ -6951,6 +6951,7 @@ sigtimedwait_post(dcontext_t *dcontext)
     if (ours) {
         app_info = (void *)ostd->sigwait_app_info;
         set_syscall_param(dcontext, 1, (reg_t)app_info);
+        signal_take_thread_tag(&ostd->sigwait_info);
     }
     if (ours && (int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
         signal_is_our_kick(&ostd->sigwait_info)) {
@@ -8693,6 +8694,38 @@ handle_clone_pre(dcontext_t *dcontext)
  * must set mcontext's register for that.
  */
 
+#ifdef LINUX
+/* The app's rt_tgsigqueueinfo to a thread of its own goes out tagged as thread-directed
+ * (signal_put_thread_tag()), from a copy of its siginfo: the app's buffer is not
+ * touched, and its register gets its pointer back in post.
+ */
+static void
+os_queue_tag_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    ostd->queue_tagged = false;
+    if ((process_id_t)sys_param(dcontext, 0) != get_process_id())
+        return;
+    kernel_siginfo_t *app = (kernel_siginfo_t *)sys_param(dcontext, 3);
+    if (!d_r_safe_read(app, sizeof(ostd->queue_info), &ostd->queue_info) ||
+        !signal_put_thread_tag(&ostd->queue_info))
+        return;
+    ostd->queue_tagged = true;
+    ostd->queue_app_info = (reg_t)app;
+    set_syscall_param(dcontext, 3, (reg_t)&ostd->queue_info);
+}
+
+static void
+os_queue_tag_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (!ostd->queue_tagged)
+        return;
+    ostd->queue_tagged = false;
+    set_syscall_param(dcontext, 3, ostd->queue_app_info);
+}
+#endif
+
 /* Returns false if system call should NOT be executed (in which case,
  * post_system_call() will *not* be called!).
  * Returns true if system call should go ahead
@@ -9467,8 +9500,8 @@ pre_system_call(dcontext_t *dcontext)
 #    endif
 #endif
 #ifdef LINUX
+    case SYS_rt_tgsigqueueinfo: os_queue_tag_pre(dcontext); break;
     case SYS_rt_sigqueueinfo: /* 178 */
-    case SYS_rt_tgsigqueueinfo:
 #endif
 #ifdef MACOS
     case SYS_sigpending: /* 176 */
@@ -10561,6 +10594,16 @@ post_system_call(dcontext_t *dcontext)
         sysnum, MCXT_SYSCALL_RES(mc), (int)MCXT_SYSCALL_RES(mc));
 
     switch (sysnum) {
+#ifdef LINUX
+    case SYS_rt_tgsigqueueinfo: os_queue_tag_post(dcontext); break;
+#    ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64:
+#    endif
+    case SYS_rt_sigtimedwait:
+        if (success && (ptr_int_t)MCXT_SYSCALL_RES(mc) > 0)
+            signal_sigtimedwait_strip(dcontext, (kernel_siginfo_t *)sys_param(dcontext, 1));
+        break;
+#endif
 
         /****************************************************************************/
         /* MEMORY REGIONS */
