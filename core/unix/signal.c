@@ -3395,6 +3395,10 @@ typedef struct _process_held_t {
 
 /* In a suspend payload's action mask: a kick, not a suspend. */
 #define KICK_ACTION 0x0b16b16
+/* A nudge (never blocked in the kernel) from a synch initiator to a thread holding back
+ * the app's instances of our suspend signal: let them in (signal_suspend_backlog_kick()).
+ */
+#define BACKLOG_RELEASE_ACTION 0x0b4c7e1
 /* Moved or handed on per pass, on the stack. */
 #define PROCESS_HELD_CHUNK 16
 
@@ -9488,7 +9492,7 @@ static void
 suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
 {
     if (sig != SUSPEND_SIGNAL || info->num_pending < SUSPEND_BACKLOG ||
-        info->suspend_backlog_in_syscall ||
+        info->suspend_backlog_in_syscall || info->suspend_synch_wants_in ||
         (kernel_sigismember(&info->app_sigblocked, sig) &&
          !info->suspend_blocked_by_handler) ||
         kernel_sigismember(SIGMASK_FROM_UCXT(ucxt), sig))
@@ -9582,6 +9586,48 @@ signal_suspend_backlog_release(int sysnum)
         return;
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
     kernel_mask_apply(info);
+}
+
+/* A synch initiator about to wait for target's suspend (os_thread_suspend_common(),
+ * os_thread_terminate()): if target holds the app's instances of our suspend signal back
+ * in the kernel (suspend_backlog_block()), our suspend waits there behind them for as
+ * long as target runs without a syscall, e.g. in a long app handler.  A nudge, which
+ * the kernel never blocks, lets them in (handle_backlog_release()).  The read of
+ * target's mask is racy: a stale one costs a spurious nudge or a later one, as the
+ * initiator sends it again on each wait.
+ */
+void
+signal_suspend_backlog_kick(dcontext_t *target, process_id_t pid, thread_id_t tid)
+{
+    if (target == NULL || target == GLOBAL_DCONTEXT || target->signal_field == NULL)
+        return;
+    thread_sig_info_t *info = (thread_sig_info_t *)target->signal_field;
+    if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) ||
+        info->suspend_synch_wants_in)
+        return;
+    kernel_siginfo_t si;
+    if (!create_nudge_signal_payload(&si, BACKLOG_RELEASE_ACTION, NUDGE_IS_INTERNAL, 0,
+                                     0))
+        return;
+    /* At RLIMIT_SIGPENDING (EAGAIN) the next wait tries again. */
+    dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, pid, tid, NUDGESIG_SIGNUM, &si);
+}
+
+/* Our handler, for signal_suspend_backlog_kick()'s nudge: the block is undone in the
+ * mask our sigreturn restores, and no new one is made until our suspend is handled
+ * (handle_suspend_signal()), as the app's instances ahead of it in the kernel would
+ * bring the backlog back.  No lock and no allocation: it may interrupt DR anywhere.  A
+ * receive in progress keeps its own block (receive_blocked) and undoes it itself, with
+ * the backlog's block gone (receive_unblock()).
+ */
+static void
+handle_backlog_release(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
+{
+    thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
+    info->suspend_synch_wants_in = true;
+    kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+    if (!kernel_sigismember(&info->receive_blocked, SUSPEND_SIGNAL))
+        kernel_sigdelset(SIGMASK_FROM_UCXT(ucxt), SUSPEND_SIGNAL);
 }
 
 /* The app's syscall has ended (post_system_call()); dispatch clears it too. */
@@ -11178,6 +11224,9 @@ handle_suspend_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
             return handle_nudge_signal(dcontext, siginfo, ucxt);
         }
     }
+    /* Our suspend got in: the backlog may be held back again. */
+    if (dcontext->signal_field != NULL)
+        ((thread_sig_info_t *)dcontext->signal_field)->suspend_synch_wants_in = false;
 
     /* We distinguish from an app signal further below from the rare case of an
      * app sending SUSPEND_SIGNAL asynchronously by looking for our particular
@@ -11357,6 +11406,13 @@ handle_nudge_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
 
     if (!is_signal_for_us(siginfo, NUDGESIG_SIGNUM))
         return true; /* pass to app */
+    if (arg->nudge_action_mask == BACKLOG_RELEASE_ACTION &&
+        TESTANY(NUDGE_IS_INTERNAL, arg->flags)) {
+        if (dcontext != NULL && dcontext != GLOBAL_DCONTEXT &&
+            dcontext->signal_field != NULL)
+            handle_backlog_release(dcontext, ucxt);
+        return false; /* do not pass to app */
+    }
 #ifndef VMX86_SERVER
     DODEBUG({
         if (TESTANY(NUDGE_GENERIC(client), arg->nudge_action_mask) &&

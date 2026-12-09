@@ -530,6 +530,11 @@ typedef struct _thread_sig_info_t {
      * block, which would keep the signal blocked while the thread sleeps.
      */
     bool suspend_backlog_in_syscall;
+    /* A synch initiator released the backlog's block to reach us
+     * (signal_suspend_backlog_kick()): no new block until our suspend is handled, as it
+     * waits in the kernel behind the app's instances.
+     */
+    volatile bool suspend_synch_wants_in;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
     kernel_sigset_t receive_blocked;
