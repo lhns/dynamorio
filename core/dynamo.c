@@ -2337,6 +2337,19 @@ dynamo_thread_init(byte *dstack_in, priv_mcontext_t *mc, void *os_data,
     else
 #endif
         d_r_mutex_lock(&thread_initexit_lock);
+#ifdef LINUX
+    /* Checked again under the lock: a thread past the check above when the end was
+     * claimed waits here while exit_other_threads_in_group() holds the lock, and gets it
+     * only after that loop found no thread left.  Its init would then hold the lock when
+     * the kernel ends the group, and a vfork child would wait on it forever.
+     */
+    if (dstack_in != NULL && os_group_ending()) {
+        thread_init_unlock(dstack_in, os_data);
+        os_new_thread_counted(os_data);
+        while (true)
+            os_thread_sleep(1000);
+    }
+#endif
 
     /* XXX i#2611: during detach, there is a race where a thread can
      * reach here on Windows despite init_apc_go_native (i#2600).
