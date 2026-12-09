@@ -3573,6 +3573,11 @@ heap_vmareas_synch_units(void)
 }
 
 /* shared between global and global_unprotected */
+static heap_unit_t *
+heap_create_unit(thread_units_t *tu, size_t size, bool must_be_new);
+static void
+heap_free_unit(heap_unit_t *unit, dcontext_t *dcontext);
+
 static void *
 common_global_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t which))
 {
