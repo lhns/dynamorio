@@ -1635,6 +1635,8 @@ signal_info_exit_sigaction(dcontext_t *dcontext, thread_sig_info_t *info,
             handler_free(dcontext, info->sighand->action[i], sizeof(kernel_sigaction_t));
         }
     }
+    /* Every other thread took its instances out at its exit (signal_thread_exit()). */
+    ASSERT(info->sighand->num_pending_suspend == info->num_pending_suspend);
     process_held_free(info->sighand);
     DELETE_LOCK(info->sighand->held_lock);
     DELETE_LOCK(info->sighand->lock);
@@ -2336,6 +2338,13 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         process_held_move(dcontext, true /*own_initexit*/);
 #endif
 
+    /* Our instances of the app's suspend signal out of the process's count while the
+     * sighand is still ours: the last thread frees it below, and another thread's exit
+     * could free it under us once our refcount is gone.
+     */
+    ATOMIC_ADD(int, info->sighand->num_pending_suspend, -info->num_pending_suspend);
+    info->num_pending_suspend = 0;
+
     /* XXX: w/ shared handlers, if parent (the owner here) dies,
      * can children keep living w/ a copy of the handlers?
      */
@@ -2388,7 +2397,11 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         info->sigpending_tail[i] = NULL;
     }
     info->num_pending = 0;
-    ATOMIC_ADD(int, info->sighand->num_pending_suspend, -info->num_pending_suspend);
+    /* Any received since we took ours out above (rare): the sighand is gone if we
+     * were its last thread.
+     */
+    if (info->num_pending_suspend != 0 && info->sighand != NULL)
+        ATOMIC_ADD(int, info->sighand->num_pending_suspend, -info->num_pending_suspend);
     info->num_pending_suspend = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
