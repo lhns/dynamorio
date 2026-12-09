@@ -2304,6 +2304,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
         info->sigpending[i] = NULL;
         info->sigpending_tail[i] = NULL;
     }
+    if (info->lab_rec > 0)
+        lab_print(info, "LABZ");
     info->num_pending = 0;
     info->num_restart = 0;
     for (i = 1; i <= MAX_SIGNUM; i++) {
@@ -6864,6 +6866,14 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             info->num_pending++;
             overflow_block(info, sig, ucxt);
             suspend_backlog_block(info, sig, ucxt);
+            if (sig == SUSPEND_SIGNAL) {
+                if (process_held)
+                    info->lab_staged++;
+                if (info->num_pending > info->lab_max)
+                    info->lab_max = info->num_pending;
+                if ((++info->lab_rec & 65535) == 0)
+                    lab_print(info, "LABP");
+            }
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
                 info->multiple_pending_units = true;
@@ -9340,8 +9350,11 @@ receive_unblock(thread_sig_info_t *info)
         /* Our suspend signal's backlog (suspend_backlog_block()) is down to half. */
         bool drained = sig == SUSPEND_SIGNAL ? info->num_pending <= SUSPEND_BACKLOG / 2
                                              : half_empty || info->sigpending[sig] == NULL;
-        if (drained)
+        if (drained) {
             kernel_sigdelset(&info->overflow_blocked, sig);
+            if (sig == SUSPEND_SIGNAL)
+                info->lab_bpu++;
+        }
     }
     kernel_mask_apply(info);
 }
@@ -9363,6 +9376,18 @@ receive_unblock(thread_sig_info_t *info)
  * the signal that never returns and makes no syscall keeps it blocked.
  */
 static void
+lab_print(thread_sig_info_t *info, const char *tag)
+{
+    print_file(STDERR,
+               "%s tid=%d rec=%d del=%d pending=%d max=%d staged=%d bp=%d bpu=%d bpr_sys=%d "
+               "bpr_wait=%d bpm=%d blocked=%d\n",
+               tag, get_sys_thread_id(), info->lab_rec, info->lab_del, info->num_pending,
+               info->lab_max, info->lab_staged, info->lab_bp, info->lab_bpu, info->lab_bpr_sys,
+               info->lab_bpr_wait, info->lab_bpm,
+               kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL));
+}
+
+static void
 suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
 {
     if (sig != SUSPEND_SIGNAL || info->num_pending < SUSPEND_BACKLOG ||
@@ -9373,6 +9398,7 @@ suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
         return;
     kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
     kernel_sigaddset(&info->overflow_blocked, sig);
+    info->lab_bp++;
 }
 
 /* A sigreturn to a context that blocks our suspend signal: the app's instances pending
@@ -9386,6 +9412,7 @@ suspend_backlog_release_if_app_blocks(thread_sig_info_t *info)
     if (kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) &&
         kernel_sigismember(&info->app_sigblocked, SUSPEND_SIGNAL)) {
         kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+        info->lab_bpm++;
         kernel_mask_apply(info);
     }
 }
@@ -9459,6 +9486,10 @@ signal_suspend_backlog_release(int sysnum)
     if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
         return;
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
+    if (sysnum >= 0)
+        info->lab_bpr_sys++;
+    else
+        info->lab_bpr_wait++;
     kernel_mask_apply(info);
 }
 
@@ -9605,6 +9636,8 @@ receive_pending_signal(dcontext_t *dcontext)
 #endif
                 carry_syscall_restart(dcontext, info, sig);
                 executing = execute_handler_from_dispatch(dcontext, sig);
+                if (sig == SUSPEND_SIGNAL)
+                    info->lab_del++;
                 free_pending_signal(info, sig);
                 /* The thread has left the interrupted syscall: for the handler, or for
                  * where the default action sent it.
