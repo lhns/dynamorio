@@ -262,14 +262,12 @@ typedef struct _os_thread_data_t {
     kernel_sigset_t sigwait_set;
     reg_t sigwait_app_info;
     kernel_siginfo_t sigwait_info;
-    /* The app's rt_tgsigqueueinfo of our suspend signal to a thread of its own, between
-     * its pre and post: the tagged copy the syscall sends (os_queue_tag_pre()).
+    /* The app's rt_tgsigqueueinfo to a thread of its own, between its pre and post: the
+     * tagged copy the syscall sends (os_queue_tag_pre()).
      */
     bool queue_tagged;
     reg_t queue_app_info;
     kernel_siginfo_t queue_info;
-    /* The signal our handler is recording carried the tag: it is thread-directed. */
-    bool sig_thread_tagged;
 
     /* i#107: If -mangle_app_seg is on, these hold the bases for both SEG_TLS
      * and LIB_SEG_TLS.  If -mangle_app_seg is off, the base for LIB_SEG_TLS

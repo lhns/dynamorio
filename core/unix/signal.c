@@ -6333,13 +6333,12 @@ handle_kick(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
  */
 static bool
 process_held_qualifies(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
-                       kernel_siginfo_t *siginfo, byte *pc, byte *xsp)
+                       kernel_siginfo_t *siginfo, byte *pc, byte *xsp, bool thread_tagged)
 {
     return process_held_signal(sig) && !dcontext->currently_stopped &&
         atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]) == 0 &&
         !sigwait_wants(dcontext, sig) && !is_signal_for_us(siginfo, sig) &&
-        signal_is_process_wide(dcontext, siginfo, pc, xsp,
-                               ((os_thread_data_t *)dcontext->os_field)->sig_thread_tagged) &&
+        signal_is_process_wide(dcontext, siginfo, pc, xsp, thread_tagged) &&
         !signal_is_fault(dcontext, sig, pc, xsp, siginfo);
 }
 #endif
@@ -6370,8 +6369,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     /* A fault the code cache raised itself, delivered at once (not delayable). */
     bool sync_fault_in_cache = false;
 
-    /* Before anything copies the siginfo: the app must not see the tag. */
-    ostd->sig_thread_tagged = signal_take_thread_tag(&frame->info);
+    /* Before anything copies the siginfo: the app must not see the tag.  A local, not
+     * thread state: a nested call (another 48 during this one) must not overwrite it.
+     */
+    bool thread_tagged = signal_take_thread_tag(&frame->info);
 
     /* We no longer block SUSPEND_SIGNAL (i#184/PR 450670) or SIGSEGV (i#193/PR 287309).
      * But we can have re-entrancy issues in this routine if the app uses the same
@@ -6438,11 +6439,10 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
         LOG(THREAD, LOG_ASYNCH, 2,
             "blocked signal: process-wide=%d (code=%d), #-unmasked=%d\n",
-            signal_is_process_wide(dcontext, &frame->info, pc, xsp, ostd->sig_thread_tagged),
+            signal_is_process_wide(dcontext, &frame->info, pc, xsp, thread_tagged),
             frame->info.si_code,
             atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]));
-        if (signal_is_process_wide(dcontext, &frame->info, pc, xsp,
-                                   ostd->sig_thread_tagged) &&
+        if (signal_is_process_wide(dcontext, &frame->info, pc, xsp, thread_tagged) &&
             !signal_is_fault(dcontext, sig, pc, (byte *)sc->SC_XSP, &frame->info) &&
             atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]) > 0 &&
             (!sig_is_alarm_signal(sig) ||
@@ -6459,7 +6459,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             reroute = true;
         }
 #if defined(LINUX) && defined(X86) && defined(X64)
-        else if (process_held_qualifies(dcontext, info, sig, &frame->info, pc, xsp)) {
+        else if (process_held_qualifies(dcontext, info, sig, &frame->info, pc, xsp,
+                                        thread_tagged)) {
             /* The process's: staged here, and moved to its list at dispatch, which we
              * reach as for a signal we deliver (a blocking syscall ends with our
              * EINTR and runs again).
@@ -6502,8 +6503,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              * can call this now.
              */
             ASSERT_NOT_TESTED();
-            handled = reroute_to_unmasked_thread(dcontext, frame, sig,
-                                                 ostd->sig_thread_tagged);
+            handled = reroute_to_unmasked_thread(dcontext, frame, sig, thread_tagged);
             if (!handled)
                 blocked = true;
         } else {
@@ -6743,8 +6743,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         /* We can't delay, but we can't have interrupted any DR locks, so we
          * can call this now.
          */
-        handled = reroute_to_unmasked_thread(dcontext, frame, sig,
-                                             ostd->sig_thread_tagged);
+        handled = reroute_to_unmasked_thread(dcontext, frame, sig, thread_tagged);
         if (handled)
             receive_now = false;
         else
@@ -6914,7 +6913,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pending_push_head(info, sig, pend);
             pend->unblocked_at_receipt = !blocked && !reroute;
             pend->process_held = process_held;
-            pend->thread_directed = ostd->sig_thread_tagged;
+            pend->thread_directed = thread_tagged;
             pend->seq = 0;
             if (process_held) {
                 pend->seq = atomic_add_exchange_int(&info->sighand->held_seq, 1);
