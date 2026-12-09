@@ -6833,6 +6833,11 @@ os_syscall_may_block(dcontext_t *dcontext)
     return false;
 }
 
+#ifdef LINUX
+static void
+os_queue_tag_post(dcontext_t *dcontext);
+#endif
+
 /* For a syscall os_syscall_may_block() found that we end with EINTR without having run
  * it (a signal came in before it began): what the kernel writes when it does that.
  * nanosleep tells the app how much of its sleep is left, all of it here.  The others
@@ -6843,6 +6848,7 @@ os_syscall_not_entered(dcontext_t *dcontext)
 {
     os_timespec_t req;
     void *rem = NULL;
+    IF_LINUX(os_queue_tag_post(dcontext));
     switch (dcontext->sys_num) {
     case SYS_nanosleep:
         if (d_r_safe_read((void *)sys_param(dcontext, 0), sizeof(req), &req))
@@ -8715,6 +8721,10 @@ os_queue_tag_pre(dcontext_t *dcontext)
     set_syscall_param(dcontext, 3, (reg_t)&ostd->queue_info);
 }
 
+/* The app's pointer back in its register: in post, or wherever the syscall is not run
+ * (the end of pre_system_call(), os_syscall_not_entered()), as natively the register is
+ * kept across the syscall.
+ */
 static void
 os_queue_tag_post(dcontext_t *dcontext)
 {
@@ -10086,6 +10096,8 @@ pre_system_call(dcontext_t *dcontext)
 #ifdef LINUX
     if (execute_syscall)
         vfork_wait_begin(dcontext);
+    else
+        os_queue_tag_post(dcontext); /* Not run: no post, the app's register back now. */
 #endif
     dcontext->whereami = old_whereami;
     return execute_syscall;
