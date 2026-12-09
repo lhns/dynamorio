@@ -8801,8 +8801,12 @@ terminate_via_kill(dcontext_t *dcontext)
          * holding none of our locks, before the kernel ends it.  Until then our handler
          * stays, for the faults DR takes on purpose.
          */
-        exit_other_threads_in_group(false /*no valid mcontext*/);
+        /* A vfork child's lock would be its parent's to clean up. */
+        bool claimant = os_group_ending();
+        exit_other_threads_in_group(false /*no valid mcontext*/, claimant);
         set_exit_signal_action((int)dcontext->sys_param0);
+        if (claimant)
+            os_group_end_keep_lock(dcontext);
         /* Our group ends with a vfork child alive, or we are that child, killed so
          * while the other group runs on: either way at once (signal_end_group()).
          */
@@ -9162,10 +9166,15 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                      * terminate_via_kill()), then the kernel on the re-raised signal,
                      * the core dumped from the app's pc in this thread, as natively.
                      */
+                    bool claimant = !last_group && os_group_ending();
                     if (last_group)
                         dynamo_process_exit();
                     else
-                        exit_other_threads_in_group(false /*no valid mcontext*/);
+                        exit_other_threads_in_group(false /*no valid mcontext*/,
+                                                    claimant);
+                    /* The kill is the sigreturn below: only syscalls till then. */
+                    if (claimant)
+                        os_group_end_keep_lock(dcontext);
                     /* Re-raise it with its siginfo rather than count on the instruction
                      * faulting again: what it faulted on can be mapped by now.  Blocked
                      * here, it stays pending until our sigreturn unblocks it, and is
