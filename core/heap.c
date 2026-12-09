@@ -2318,6 +2318,9 @@ d_r_heap_init(void)
     int i;
     DEBUG_DECLARE(uint prev_sz = 0;)
 
+    diag_hold_lock[1] = &heap_unit_lock; /* lab only (diag-holdtime) */
+    diag_hold_lock[2] = &global_alloc_lock;
+
     LOG(GLOBAL, LOG_TOP | LOG_HEAP, 2, "Heap bucket sizes are:\n");
     /* make sure we'll preserve alignment */
     ASSERT(ALIGNED(HEADER_SIZE, HEAP_ALIGNMENT));

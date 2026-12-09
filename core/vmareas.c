@@ -1601,6 +1601,7 @@ void
 dynamo_vm_areas_init(void)
 {
     VMVECTOR_ALLOC_VECTOR(dynamo_areas, GLOBAL_DCONTEXT, VECTOR_SHARED, dynamo_areas);
+    diag_hold_lock[0] = &dynamo_areas->lock; /* lab only */
 }
 
 void
@@ -3594,8 +3595,10 @@ dynamo_vm_areas_lock(void)
          *   heap_low_on_memory | release_guarded_real_memory
          */
         ASSERT_CURIOSITY(dynamo_areas_recursion <= 4);
-    } else
+    } else {
         d_r_write_lock(&dynamo_areas->lock);
+        diag_hold_begin(&dynamo_areas->lock, __builtin_return_address(0));
+    }
 }
 
 void
@@ -3610,8 +3613,14 @@ dynamo_vm_areas_unlock(void)
     if (dynamo_areas_recursion > 0) {
         ASSERT_OWN_WRITE_LOCK(true, &dynamo_areas->lock);
         dynamo_areas_recursion--;
-    } else
+    } else {
+        void *acq = NULL;
+        int which;
+        uint64 d = diag_hold_take(&dynamo_areas->lock, &acq, &which);
         d_r_write_unlock(&dynamo_areas->lock);
+        if (d != 0)
+            diag_hold_print(which, d, acq, __builtin_return_address(0));
+    }
     all_memory_areas_unlock();
 }
 

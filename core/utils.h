@@ -818,6 +818,15 @@ spinmutex_testlock(spin_mutex_t *spin_lock)
 }
 
 /* A recursive lock can be taken more than once by the owning thread */
+/* Lab only (diag-holdtime). */
+extern void *diag_hold_lock[3];
+void
+diag_hold_begin(void *l, void *pc);
+uint64
+diag_hold_take(void *l, void **acq, int *which);
+void
+diag_hold_print(int which, uint64 d, void *acq, void *rel);
+
 void
 acquire_recursive_lock(recursive_lock_t *lock);
 bool

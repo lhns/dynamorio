@@ -1059,6 +1059,68 @@ own_recursive_lock(recursive_lock_t *lock)
     lock->count = 1;
 }
 
+/* Lab only (diag-holdtime): holds of dynamo_areas->lock (0), heap_unit_lock (1) and
+ * global_alloc_lock (2) over DIAG_HOLD_MIN TSC cycles, printed as
+ * "@@H which tid cycles acquirer releaser" (callers less the library base).
+ */
+#define DIAG_HOLD_MIN 1000000ULL
+void *diag_hold_lock[3];
+static struct {
+    uint64 t0;
+    void *pc;
+} diag_hold[3];
+
+static inline int
+diag_hold_which(void *l)
+{
+    for (int i = 0; i < 3; i++) {
+        if (diag_hold_lock[i] == l && l != NULL)
+            return i;
+    }
+    return -1;
+}
+
+void
+diag_hold_begin(void *l, void *pc)
+{
+    int w = diag_hold_which(l);
+    if (w < 0)
+        return;
+    uint64 t;
+    RDTSC_LL(t);
+    diag_hold[w].t0 = t;
+    diag_hold[w].pc = pc;
+}
+
+/* Before the release, while we still own the lock: returns the cycles held (0 if not
+ * timed) and the acquirer, for diag_hold_print() once the lock is released.
+ */
+uint64
+diag_hold_take(void *l, void **acq, int *which)
+{
+    int w = diag_hold_which(l);
+    *which = w;
+    if (w < 0 || diag_hold[w].t0 == 0)
+        return 0;
+    uint64 t;
+    RDTSC_LL(t);
+    uint64 d = t - diag_hold[w].t0;
+    diag_hold[w].t0 = 0;
+    *acq = diag_hold[w].pc;
+    return d;
+}
+
+void
+diag_hold_print(int which, uint64 d, void *acq, void *rel)
+{
+    if (d < DIAG_HOLD_MIN)
+        return;
+    byte *base = get_dynamorio_dll_start();
+    print_file(STDERR, "@@H %d %d " UINT64_FORMAT_STRING " " PFX " " PFX "\n", which,
+               (int)get_sys_thread_id(), d, (ptr_uint_t)((byte *)acq - base),
+               (ptr_uint_t)((byte *)rel - base));
+}
+
 void
 acquire_recursive_app_lock(recursive_lock_t *lock, priv_mcontext_t *mc)
 {
@@ -1079,6 +1141,8 @@ void
 acquire_recursive_lock(recursive_lock_t *lock)
 {
     acquire_recursive_app_lock(lock, NULL);
+    if (lock->count == 1)
+        diag_hold_begin(lock, __builtin_return_address(0));
 }
 
 bool
@@ -1104,8 +1168,13 @@ release_recursive_lock(recursive_lock_t *lock)
     ASSERT(lock->count > 0);
     lock->count--;
     if (lock->count == 0) {
+        void *acq = NULL;
+        int which;
+        uint64 d = diag_hold_take(lock, &acq, &which);
         lock->owner = INVALID_THREAD_ID;
         d_r_mutex_unlock(&lock->lock);
+        if (d != 0)
+            diag_hold_print(which, d, acq, __builtin_return_address(0));
     }
 }
 
