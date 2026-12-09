@@ -348,7 +348,8 @@ static void
 execute_default_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *frame);
 
 static bool
-reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig);
+reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig,
+                           bool thread_tagged);
 
 #if defined(LINUX) && defined(X86) && defined(X64)
 static void
@@ -440,8 +441,36 @@ signal_is_fault(dcontext_t *dcontext, int sig, byte *pc, byte *xsp,
     }
 }
 
+/* An SI_QUEUE instance the app sent with rt_tgsigqueueinfo to one of its own threads
+ * carries this in bytes of the siginfo SI_QUEUE leaves unused, which the kernel stores
+ * and delivers as they are (os_queue_tag_pre()).  Without it, it would look like
+ * the rt_sigqueueinfo of a process-wide one: the two give the same siginfo.
+ */
+#define THREAD_DIRECTED_TAG_OFFS 40
+#define THREAD_DIRECTED_TAG 0x7464716472746864ULL
+
+static inline uint64 *
+thread_tag_slot(kernel_siginfo_t *siginfo)
+{
+    return (uint64 *)((byte *)siginfo + THREAD_DIRECTED_TAG_OFFS);
+}
+
+/* Takes the tag out of a siginfo before anyone (the app included) sees it; returns
+ * whether it was there.
+ */
+bool
+signal_take_thread_tag(kernel_siginfo_t *siginfo)
+{
+    if (siginfo->si_code != SI_QUEUE || *thread_tag_slot(siginfo) != THREAD_DIRECTED_TAG)
+        return false;
+    *thread_tag_slot(siginfo) = 0;
+    return true;
+}
+
+/* thread_tagged: the instance carried the tag (signal_take_thread_tag()). */
 static bool
-signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, byte *xsp)
+signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, byte *xsp,
+                       bool thread_tagged)
 {
 #ifdef MACOS
     if (sig_is_alarm_signal(info->si_signo))
@@ -476,6 +505,8 @@ signal_is_process_wide(dcontext_t *dcontext, kernel_siginfo_t *info, byte *pc, b
         }
         return true;
     case SI_QUEUE:
+        if (thread_tagged)
+            return false;
         if (is_at_do_syscall(dcontext, pc, xsp) &&
             dcontext->sys_num == SYS_rt_tgsigqueueinfo)
             return false;
@@ -2194,7 +2225,7 @@ requeue_held_at_exit(dcontext_t *dcontext, int sig, sigpending_t *pend)
     if (dynamo_exited || dcontext->owning_process != get_process_id() ||
         (is_last_app_thread() && !doing_detach) ||
         !signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
-                                (byte *)sc->SC_XSP))
+                                (byte *)sc->SC_XSP, pend->thread_directed))
         return;
     if (is_last_app_thread())
         detach_requeue_add(sig, siginfo);
@@ -6318,7 +6349,8 @@ process_held_qualifies(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
     return process_held_signal(sig) && !dcontext->currently_stopped &&
         atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]) == 0 &&
         !sigwait_wants(dcontext, sig) && !is_signal_for_us(siginfo, sig) &&
-        signal_is_process_wide(dcontext, siginfo, pc, xsp) &&
+        signal_is_process_wide(dcontext, siginfo, pc, xsp,
+                               ((os_thread_data_t *)dcontext->os_field)->sig_thread_tagged) &&
         !signal_is_fault(dcontext, sig, pc, xsp, siginfo);
 }
 #endif
@@ -6348,6 +6380,9 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
     fragment_t wrapper;
     /* A fault the code cache raised itself, delivered at once (not delayable). */
     bool sync_fault_in_cache = false;
+
+    /* Before anything copies the siginfo: the app must not see the tag. */
+    ostd->sig_thread_tagged = signal_take_thread_tag(&frame->info);
 
     /* We no longer block SUSPEND_SIGNAL (i#184/PR 450670) or SIGSEGV (i#193/PR 287309).
      * But we can have re-entrancy issues in this routine if the app uses the same
@@ -6414,9 +6449,11 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
          */
         LOG(THREAD, LOG_ASYNCH, 2,
             "blocked signal: process-wide=%d (code=%d), #-unmasked=%d\n",
-            signal_is_process_wide(dcontext, &frame->info, pc, xsp), frame->info.si_code,
+            signal_is_process_wide(dcontext, &frame->info, pc, xsp, ostd->sig_thread_tagged),
+            frame->info.si_code,
             atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]));
-        if (signal_is_process_wide(dcontext, &frame->info, pc, xsp) &&
+        if (signal_is_process_wide(dcontext, &frame->info, pc, xsp,
+                                   ostd->sig_thread_tagged) &&
             !signal_is_fault(dcontext, sig, pc, (byte *)sc->SC_XSP, &frame->info) &&
             atomic_aligned_read_int(&info->sighand->threads_unmasked[sig]) > 0 &&
             (!sig_is_alarm_signal(sig) ||
@@ -6476,7 +6513,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
              * can call this now.
              */
             ASSERT_NOT_TESTED();
-            handled = reroute_to_unmasked_thread(dcontext, frame, sig);
+            handled = reroute_to_unmasked_thread(dcontext, frame, sig,
+                                                 ostd->sig_thread_tagged);
             if (!handled)
                 blocked = true;
         } else {
@@ -6716,7 +6754,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         /* We can't delay, but we can't have interrupted any DR locks, so we
          * can call this now.
          */
-        handled = reroute_to_unmasked_thread(dcontext, frame, sig);
+        handled = reroute_to_unmasked_thread(dcontext, frame, sig,
+                                             ostd->sig_thread_tagged);
         if (handled)
             receive_now = false;
         else
@@ -6887,6 +6926,7 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pending_push_head(info, sig, pend);
             pend->unblocked_at_receipt = !blocked && !reroute;
             pend->process_held = process_held;
+            pend->thread_directed = ostd->sig_thread_tagged;
             pend->seq = 0;
             if (process_held) {
                 pend->seq = atomic_add_exchange_int(&info->sighand->held_seq, 1);
@@ -9145,12 +9185,13 @@ execute_default_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *fram
 }
 
 static bool
-reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig)
+reroute_to_unmasked_thread(dcontext_t *dcontext, sigframe_rt_t *frame, int sig,
+                           bool thread_tagged)
 {
     kernel_siginfo_t *siginfo = &frame->info;
     sigcontext_t *sc = get_sigcontext_from_rt_frame(frame);
     if (!signal_is_process_wide(dcontext, siginfo, (byte *)sc->SC_XIP,
-                                (byte *)sc->SC_XSP))
+                                (byte *)sc->SC_XSP, thread_tagged))
         return false;
     bool found = false;
     thread_record_t **trecs;
@@ -9583,7 +9624,8 @@ receive_pending_signal(dcontext_t *dcontext)
                         continue;
                     }
                     if (reroute_to_unmasked_thread(
-                            dcontext, &info->sigpending[sig]->rt_frame, sig)) {
+                            dcontext, &info->sigpending[sig]->rt_frame, sig,
+                            info->sigpending[sig]->thread_directed)) {
                         free_pending_signal(info, sig);
                         continue;
                     }
@@ -10987,6 +11029,40 @@ is_signal_for_us(kernel_siginfo_t *siginfo, int sig_expecting)
     }
     return true;
 }
+
+/* Tags a copy of the siginfo of the app's rt_tgsigqueueinfo to a thread of its own
+ * (os_queue_tag_pre()) as thread-directed, unless the app uses those bytes itself.
+ * Returns whether it did.  Without it, a thread-directed
+ * SI_QUEUE instance the target blocks is taken as the process's: rerouted to another
+ * thread (i#2311) or held for the process (process_held_move()).  The tag is taken out
+ * wherever the app can read the siginfo: our handler (record_pending_signal()), our
+ * sigtimedwait (sigtimedwait_post()), and the kernel's own answer to an rt_sigtimedwait
+ * (signal_sigtimedwait_strip()).  A signalfd read cannot show it: signalfd_siginfo has
+ * no field there.  A sender in another process is not tagged.
+ */
+bool
+signal_put_thread_tag(kernel_siginfo_t *siginfo)
+{
+    if (siginfo->si_code != SI_QUEUE || *thread_tag_slot(siginfo) != 0)
+        return false;
+    *thread_tag_slot(siginfo) = THREAD_DIRECTED_TAG;
+    return true;
+}
+
+/* post_system_call() of an rt_sigtimedwait that returned a signal: the kernel copies a
+ * held instance to the app's siginfo itself (#53), tag included.
+ */
+void
+signal_sigtimedwait_strip(dcontext_t *dcontext, kernel_siginfo_t *app_info)
+{
+    kernel_siginfo_t si;
+    if (app_info == NULL || !d_r_safe_read(app_info, THREAD_DIRECTED_TAG_OFFS + 8, &si) ||
+        !signal_take_thread_tag(&si))
+        return;
+    uint64 zero = 0;
+    safe_write_ex(thread_tag_slot(app_info), sizeof(zero), &zero, NULL);
+}
+
 
 bool
 signal_is_our_suspend(kernel_siginfo_t *siginfo)
