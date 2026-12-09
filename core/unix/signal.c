@@ -6441,11 +6441,11 @@ lab_print(thread_sig_info_t *info, const char *tag)
 {
     print_file(STDERR,
                "%s tid=%d ms=%d rec=%d pending=%d max=%d bp=%d bpu=%d bpr=%d bpm=%d "
-               "hdrop=%d rel=%d swi=%d sus=%d proc=%d\n",
+               "hdrop=%d rel=%d swi=%d sus=%d bpx=%d proc=%d\n",
                tag, get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
                info->lab_rec, info->num_pending, info->lab_max, info->lab_bp,
                info->lab_bpu, info->lab_bpr, info->lab_bpm, info->lab_hdrop, info->lab_rel,
-               info->lab_swi, info->lab_sus,
+               info->lab_swi, info->lab_sus, info->lab_bpx,
                info->sighand == NULL ? -1 : info->sighand->num_pending_suspend);
 }
 
@@ -9631,8 +9631,11 @@ signal_suspend_backlog_release(int sysnum)
          */
         byte *sp = (byte *)&info;
         if (sp >= (byte *)info->sigstack.ss_sp &&
-            sp < (byte *)info->sigstack.ss_sp + info->sigstack.ss_size)
+            sp < (byte *)info->sigstack.ss_sp + info->sigstack.ss_size) {
+            if (kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
+                info->lab_bpx++;
             return;
+        }
     }
     if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
         return;
