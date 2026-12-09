@@ -9581,6 +9581,15 @@ signal_suspend_backlog_release(int sysnum)
         if (syscall_cannot_block(sysnum))
             return;
         info->suspend_backlog_in_syscall = true;
+    } else {
+        /* A DR wait in our handler, on our sigstack: its return restores the
+         * interrupted mask, block included, so undoing the block here would only lose
+         * track of it (the drain would not undo it any more).
+         */
+        byte *sp = (byte *)&info;
+        if (sp >= (byte *)info->sigstack.ss_sp &&
+            sp < (byte *)info->sigstack.ss_sp + info->sigstack.ss_size)
+            return;
     }
     if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL))
         return;
@@ -9594,16 +9603,22 @@ signal_suspend_backlog_release(int sysnum)
  * long as target runs without a syscall, e.g. in a long app handler.  A nudge, which
  * the kernel never blocks, lets them in (handle_backlog_release()).  The read of
  * target's mask is racy: a stale one costs a spurious nudge or a later one, as the
- * initiator sends it again on each wait.
+ * initiator sends it again on each wait, then always (the target's mask is not ours to
+ * read).
  */
 void
-signal_suspend_backlog_kick(dcontext_t *target, process_id_t pid, thread_id_t tid)
+signal_suspend_backlog_kick(dcontext_t *target, process_id_t pid, thread_id_t tid,
+                            bool always)
 {
     if (target == NULL || target == GLOBAL_DCONTEXT || target->signal_field == NULL)
         return;
     thread_sig_info_t *info = (thread_sig_info_t *)target->signal_field;
-    if (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) ||
-        info->suspend_synch_wants_in)
+    /* Before that our handler would give the nudge to the app. */
+    if (!info->fully_initialized)
+        return;
+    if (!always &&
+        (!kernel_sigismember(&info->overflow_blocked, SUSPEND_SIGNAL) ||
+         info->suspend_synch_wants_in))
         return;
     kernel_siginfo_t si;
     if (!create_nudge_signal_payload(&si, BACKLOG_RELEASE_ACTION, NUDGE_IS_INTERNAL, 0,

@@ -4419,7 +4419,7 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
     /* A target holding the app's instances of our suspend signal back in the kernel
      * would never take our suspend: it is let in (again on each wait below).
      */
-    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id);
+    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, false);
     /* we can unlock before the wait loop b/c we're using a separate "resumed"
      * int and os_thread_resume holds the lock across its wait.  this way a resume
      * can proceed as soon as the suspended thread is suspended, before the
@@ -4463,7 +4463,7 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
         if (ksynch_get_value(&ostd->suspended) == 0) {
             /* If it still has to wait, give up the cpu. */
             os_thread_yield();
-            signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id);
+            signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, true);
         }
     }
     return true;
@@ -4525,7 +4525,7 @@ os_thread_terminate(thread_record_t *tr)
      * another signal than to resume it.
      */
     bool res = send_suspend_signal(tr, tr->pid, tr->id);
-    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id);
+    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, false);
     return res;
 }
 
