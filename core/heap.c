@@ -3785,8 +3785,6 @@ heap_create_unit(thread_units_t *tu, size_t size, bool must_be_new)
         u = (heap_unit_t *)get_guarded_real_memory(size, commit_size,
                                                    MEMPROT_READ | MEMPROT_WRITE, false,
                                                    true, NULL, tu->which _IF_DEBUG(""));
-        if (fresh)
-            dynamo_vm_areas_lock();
         /* XXX: handle low memory conditions by freeing units, + fcache units? */
         ASSERT(u);
         LOG(GLOBAL, LOG_HEAP, 2, "New heap unit: " PFX "-" PFX "\n", u,
@@ -3811,6 +3809,11 @@ heap_create_unit(thread_units_t *tu, size_t size, bool must_be_new)
         tu->num_units++;
     });
 
+    /* Lab: the header is written (its page faulted in, which waits for mmap_lock)
+     * before we take the lock again to link the unit.
+     */
+    if (fresh && dead == NULL)
+        dynamo_vm_areas_lock();
     acquire_recursive_lock(&heap_unit_lock);
     u->next_global = heapmgt->heap.units;
     if (heapmgt->heap.units != NULL)
