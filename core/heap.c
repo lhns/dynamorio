@@ -258,6 +258,10 @@ typedef struct _thread_units_t {
     dcontext_t *dcontext; /* back pointer to owner */
     which_vmm_t which;
     bool writable; /* remember state of heap protection */
+    /* Lab (diag-heapfix): a global heap's next unit, made with no lock held
+     * (common_global_heap_alloc()), so taking it needs no dynamo_vm_areas_lock.
+     */
+    heap_unit_t *spare;
 #ifdef HEAP_ACCOUNTING
     heap_acct_t acct;
 #endif
@@ -3586,6 +3590,33 @@ common_global_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t w
     acquire_recursive_lock(&global_alloc_lock);
     p = common_heap_alloc(tu, size HEAPACCT(which));
     release_recursive_lock(&global_alloc_lock);
+    if (p == NULL && !self_owns_dynamo_vm_area_lock() &&
+        safe_to_allocate_or_free_heap_units()) {
+        /* Lab (diag-heapfix): make the next unit with no lock held, so its reserve
+         * and commit (mprotect, which waits for mmap_lock) hold neither
+         * global_alloc_lock nor dynamo_vm_areas_lock, then retry with it as the spare.
+         */
+        size_t unit_size = 0;
+        heap_unit_t *extra = NULL;
+        acquire_recursive_lock(&global_alloc_lock);
+        if (tu->spare == NULL) {
+            unit_size = UNITALLOC(tu->cur_unit) * 2;
+            if (unit_size > HEAP_UNIT_MAX_SIZE)
+                unit_size = HEAP_UNIT_MAX_SIZE;
+        }
+        release_recursive_lock(&global_alloc_lock);
+        if (unit_size != 0)
+            extra = heap_create_unit(tu, unit_size, false /*can reuse*/);
+        acquire_recursive_lock(&global_alloc_lock);
+        if (extra != NULL && tu->spare == NULL) {
+            tu->spare = extra;
+            extra = NULL;
+        }
+        p = common_heap_alloc(tu, size HEAPACCT(which));
+        release_recursive_lock(&global_alloc_lock);
+        if (extra != NULL)
+            heap_free_unit(extra, GLOBAL_DCONTEXT);
+    }
     if (p == NULL) {
         /* circular dependence solution: we need to hold DR lock before
          * global alloc lock -- so we back out, grab it, and retry
@@ -3937,6 +3968,7 @@ threadunits_init(dcontext_t *dcontext, thread_units_t *tu, size_t size, bool rea
     }
     tu->top_unit = heap_create_unit(tu, size, false /*can reuse*/);
     tu->cur_unit = tu->top_unit;
+    tu->spare = NULL;
     tu->dcontext = dcontext;
     tu->writable = true;
 #ifdef HEAP_ACCOUNTING
@@ -4078,6 +4110,10 @@ threadunits_exit(thread_units_t *tu, dcontext_t *dcontext)
         tu->free_list[i] = NULL;
     }
 #endif
+    if (tu->spare != NULL) {
+        heap_free_unit(tu->spare, dcontext);
+        tu->spare = NULL;
+    }
     u = tu->top_unit;
     while (u != NULL) {
         DOLOG(1, LOG_HEAP | LOG_STATS, {
@@ -4430,16 +4466,21 @@ common_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t which))
             POINTER_OVERFLOW_ON_ADD(u->cur_pc, alloc_size) /*xref PR 495961*/) {
             /* We either have to extend the current unit or, failing that,
              * allocate a new unit. */
-            if (!safe_to_allocate_or_free_heap_units()) {
+            bool safe = safe_to_allocate_or_free_heap_units();
+            if (!safe) {
                 /* circular dependence solution: we need to hold dynamo areas
                  * lock before global alloc lock in case we end up adding a new
                  * unit or we hit oom (which may free units) while extending
                  * the commmitment -- so we back out, grab it, and then come
-                 * back. */
-                return NULL;
+                 * back.
+                 * Lab: unless this unit is fully committed and a spare is ready.
+                 */
+                if (tu->spare == NULL || u->end_pc < u->reserved_end_pc)
+                    return NULL;
+            } else {
+                /* try to extend if possible */
+                heap_unit_extend_commitment(u, alloc_size, MEMPROT_READ | MEMPROT_WRITE);
             }
-            /* try to extend if possible */
-            heap_unit_extend_commitment(u, alloc_size, MEMPROT_READ | MEMPROT_WRITE);
             /* check again after extending commit */
             if (u->cur_pc + alloc_size > u->end_pc ||
                 POINTER_OVERFLOW_ON_ADD(u->cur_pc, alloc_size) /*xref PR 495961*/) {
@@ -4472,7 +4513,14 @@ common_heap_alloc(thread_units_t *tu, size_t size HEAPACCT(which_heap_t which))
                         if (unit_size > HEAP_UNIT_MAX_SIZE)
                             unit_size = HEAP_UNIT_MAX_SIZE;
                         ASSERT(unit_size > UNITOVERHEAD);
-                        new_unit = heap_create_unit(tu, unit_size, false /*can reuse*/);
+                        if (tu->spare != NULL &&
+                            (size_t)(tu->spare->end_pc - tu->spare->cur_pc) >= alloc_size) {
+                            new_unit = tu->spare;
+                            tu->spare = NULL;
+                        } else if (!safe) {
+                            return NULL;
+                        } else
+                            new_unit = heap_create_unit(tu, unit_size, false /*can reuse*/);
                         prev->next_local = new_unit;
 #ifdef DEBUG_MEMORY
                         LOG(THREAD, LOG_HEAP, 2,
