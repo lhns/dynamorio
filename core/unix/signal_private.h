@@ -346,6 +346,8 @@ typedef struct _sigpending_t {
      * process list (process_held_move()); seq is its place in the process's order.
      */
     bool process_held;
+    /* Sent to this thread alone (signal_take_thread_tag()): never the process's. */
+    bool thread_directed;
     int seq;
     struct _sigpending_t *next;
 #if defined(LINUX) && defined(X86)

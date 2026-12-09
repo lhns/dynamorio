@@ -6833,6 +6833,11 @@ os_syscall_may_block(dcontext_t *dcontext)
     return false;
 }
 
+#ifdef LINUX
+static void
+os_queue_tag_post(dcontext_t *dcontext);
+#endif
+
 /* For a syscall os_syscall_may_block() found that we end with EINTR without having run
  * it (a signal came in before it began): what the kernel writes when it does that.
  * nanosleep tells the app how much of its sleep is left, all of it here.  The others
@@ -6843,6 +6848,7 @@ os_syscall_not_entered(dcontext_t *dcontext)
 {
     os_timespec_t req;
     void *rem = NULL;
+    IF_LINUX(os_queue_tag_post(dcontext));
     switch (dcontext->sys_num) {
     case SYS_nanosleep:
         if (d_r_safe_read((void *)sys_param(dcontext, 0), sizeof(req), &req))
@@ -6951,6 +6957,7 @@ sigtimedwait_post(dcontext_t *dcontext)
     if (ours) {
         app_info = (void *)ostd->sigwait_app_info;
         set_syscall_param(dcontext, 1, (reg_t)app_info);
+        signal_take_thread_tag(&ostd->sigwait_info);
     }
     if (ours && (int)MCXT_SYSCALL_RES(mc) == SUSPEND_SIGNAL &&
         signal_is_our_kick(&ostd->sigwait_info)) {
@@ -8693,6 +8700,42 @@ handle_clone_pre(dcontext_t *dcontext)
  * must set mcontext's register for that.
  */
 
+#ifdef LINUX
+/* The app's rt_tgsigqueueinfo to a thread of its own goes out tagged as thread-directed
+ * (signal_put_thread_tag()), from a copy of its siginfo: the app's buffer is not
+ * touched, and its register gets its pointer back in post.
+ */
+static void
+os_queue_tag_pre(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    ostd->queue_tagged = false;
+    if ((process_id_t)sys_param(dcontext, 0) != get_process_id())
+        return;
+    kernel_siginfo_t *app = (kernel_siginfo_t *)sys_param(dcontext, 3);
+    if (!d_r_safe_read(app, sizeof(ostd->queue_info), &ostd->queue_info) ||
+        !signal_put_thread_tag(&ostd->queue_info))
+        return;
+    ostd->queue_tagged = true;
+    ostd->queue_app_info = (reg_t)app;
+    set_syscall_param(dcontext, 3, (reg_t)&ostd->queue_info);
+}
+
+/* The app's pointer back in its register: in post, or wherever the syscall is not run
+ * (the end of pre_system_call(), os_syscall_not_entered()), as natively the register is
+ * kept across the syscall.
+ */
+static void
+os_queue_tag_post(dcontext_t *dcontext)
+{
+    os_thread_data_t *ostd = (os_thread_data_t *)dcontext->os_field;
+    if (!ostd->queue_tagged)
+        return;
+    ostd->queue_tagged = false;
+    set_syscall_param(dcontext, 3, ostd->queue_app_info);
+}
+#endif
+
 /* Returns false if system call should NOT be executed (in which case,
  * post_system_call() will *not* be called!).
  * Returns true if system call should go ahead
@@ -9467,8 +9510,8 @@ pre_system_call(dcontext_t *dcontext)
 #    endif
 #endif
 #ifdef LINUX
+    case SYS_rt_tgsigqueueinfo: os_queue_tag_pre(dcontext); break;
     case SYS_rt_sigqueueinfo: /* 178 */
-    case SYS_rt_tgsigqueueinfo:
 #endif
 #ifdef MACOS
     case SYS_sigpending: /* 176 */
@@ -10053,6 +10096,8 @@ pre_system_call(dcontext_t *dcontext)
 #ifdef LINUX
     if (execute_syscall)
         vfork_wait_begin(dcontext);
+    else
+        os_queue_tag_post(dcontext); /* Not run: no post, the app's register back now. */
 #endif
     dcontext->whereami = old_whereami;
     return execute_syscall;
@@ -10561,6 +10606,16 @@ post_system_call(dcontext_t *dcontext)
         sysnum, MCXT_SYSCALL_RES(mc), (int)MCXT_SYSCALL_RES(mc));
 
     switch (sysnum) {
+#ifdef LINUX
+    case SYS_rt_tgsigqueueinfo: os_queue_tag_post(dcontext); break;
+#    ifdef SYS_rt_sigtimedwait_time64
+    case SYS_rt_sigtimedwait_time64:
+#    endif
+    case SYS_rt_sigtimedwait:
+        if (success && (ptr_int_t)MCXT_SYSCALL_RES(mc) > 0)
+            signal_sigtimedwait_strip(dcontext, (kernel_siginfo_t *)sys_param(dcontext, 1));
+        break;
+#endif
 
         /****************************************************************************/
         /* MEMORY REGIONS */
