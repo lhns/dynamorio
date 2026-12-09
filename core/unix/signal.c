@@ -6441,10 +6441,11 @@ lab_print(thread_sig_info_t *info, const char *tag)
 {
     print_file(STDERR,
                "%s tid=%d ms=%d rec=%d pending=%d max=%d bp=%d bpu=%d bpr=%d bpm=%d "
-               "hdrop=%d proc=%d\n",
+               "hdrop=%d rel=%d swi=%d sus=%d proc=%d\n",
                tag, get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
                info->lab_rec, info->num_pending, info->lab_max, info->lab_bp,
-               info->lab_bpu, info->lab_bpr, info->lab_bpm, info->lab_hdrop,
+               info->lab_bpu, info->lab_bpr, info->lab_bpm, info->lab_hdrop, info->lab_rel,
+               info->lab_swi, info->lab_sus,
                info->sighand == NULL ? -1 : info->sighand->num_pending_suspend);
 }
 
@@ -9528,6 +9529,9 @@ receive_unblock(thread_sig_info_t *info)
 static void
 suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
 {
+    if (sig == SUSPEND_SIGNAL && info->num_pending >= SUSPEND_BACKLOG &&
+        info->suspend_synch_wants_in)
+        info->lab_swi++;
     if (sig != SUSPEND_SIGNAL || info->num_pending < SUSPEND_BACKLOG ||
         info->suspend_backlog_in_syscall || info->suspend_synch_wants_in ||
         (kernel_sigismember(&info->app_sigblocked, sig) &&
@@ -9680,6 +9684,8 @@ handle_backlog_release(dcontext_t *dcontext, kernel_ucontext_t *ucxt)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     info->suspend_synch_wants_in = true;
+    info->lab_rel++;
+    lab_print(info, "LABR");
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
     if (!kernel_sigismember(&info->receive_blocked, SUSPEND_SIGNAL))
         kernel_sigdelset(SIGMASK_FROM_UCXT(ucxt), SUSPEND_SIGNAL);
@@ -11280,8 +11286,14 @@ handle_suspend_signal(dcontext_t *dcontext, kernel_siginfo_t *siginfo,
         }
     }
     /* Our suspend got in: the backlog may be held back again. */
-    if (dcontext->signal_field != NULL)
-        ((thread_sig_info_t *)dcontext->signal_field)->suspend_synch_wants_in = false;
+    if (dcontext->signal_field != NULL) {
+        thread_sig_info_t *li = (thread_sig_info_t *)dcontext->signal_field;
+        if (li->suspend_synch_wants_in) {
+            li->lab_sus++;
+            lab_print(li, "LABS");
+        }
+        li->suspend_synch_wants_in = false;
+    }
 
     /* We distinguish from an app signal further below from the rare case of an
      * app sending SUSPEND_SIGNAL asynchronously by looking for our particular

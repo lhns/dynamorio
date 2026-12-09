@@ -536,7 +536,7 @@ typedef struct _thread_sig_info_t {
      */
     volatile bool suspend_synch_wants_in;
     /* lab counters (diag-c-cnt) */
-    int lab_rec, lab_max, lab_bp, lab_bpu, lab_bpr, lab_bpm, lab_hdrop;
+    int lab_rec, lab_max, lab_bp, lab_bpu, lab_bpr, lab_bpm, lab_hdrop, lab_rel, lab_swi, lab_sus;
     uint64 lab_t0;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
