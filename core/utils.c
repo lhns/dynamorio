@@ -859,6 +859,39 @@ mutex_ownable(mutex_t *lock)
 static bool
 mutex_trylock_uncounted(mutex_t *lock);
 
+/* Lab only (diag-vge-owner): each take and release of thread_initexit_lock, read from
+ * a hung process's memory.  op: 1 acquired (lock_app), 2 trylock, 3 unlock,
+ * 4 hand over, 5 take over, 6 contended wait begins, 7 acquired (d_r_mutex_lock caller).
+ */
+typedef struct {
+    int seq;
+    int tid;
+    int pid;
+    int op;
+    void *pc;
+} vge_ev_t;
+#define VGE_RING 128
+typedef struct {
+    vge_ev_t ev[VGE_RING];
+} vge_ring_t;
+DECLARE_NEVERPROT_VAR(vge_ring_t vge_ring, { { { 0 } } });
+DECLARE_NEVERPROT_VAR(volatile int vge_idx, 0);
+
+static void
+vge_note(mutex_t *lock, int op, void *pc)
+{
+    if (lock != &thread_initexit_lock)
+        return;
+    int i = atomic_add_exchange_int(&vge_idx, 1);
+    vge_ev_t *e = &vge_ring.ev[(uint)i % VGE_RING];
+    e->seq = 0;
+    e->tid = (int)get_sys_thread_id();
+    e->pid = (int)get_process_id();
+    e->op = op;
+    e->pc = pc;
+    e->seq = i;
+}
+
 void
 d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
 {
@@ -875,8 +908,10 @@ d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
     if (spinlock_count) {
         uint i;
         /* in the common case we'll just get it */
-        if (mutex_trylock_uncounted(lock))
+        if (mutex_trylock_uncounted(lock)) {
+            vge_note(lock, 1, __builtin_return_address(0));
             return;
+        }
 
         /* otherwise contended, we should spin for some time */
         i = spinlock_count;
@@ -908,6 +943,7 @@ d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
     DEADLOCK_AVOIDANCE_LOCK(lock, acquired, ownable);
 
     if (!acquired) {
+        vge_note(lock, 6, __builtin_return_address(0));
         mutex_wait_contended_lock(lock, mc);
 #ifdef DEADLOCK_AVOIDANCE
         DEADLOCK_AVOIDANCE_LOCK(lock, true, ownable); /* now we got it  */
@@ -916,12 +952,14 @@ d_r_mutex_lock_app(mutex_t *lock, priv_mcontext_t *mc)
             lock->max_contended_requests = (uint)lock->lock_requests;
 #endif
     }
+    vge_note(lock, 1, __builtin_return_address(0));
 }
 
 void
 d_r_mutex_lock(mutex_t *lock)
 {
     d_r_mutex_lock_app(lock, NULL);
+    vge_note(lock, 7, __builtin_return_address(0));
 }
 
 /* try once to grab the lock, return whether or not successful */
@@ -933,6 +971,8 @@ d_r_mutex_trylock(mutex_t *lock)
     acquired = mutex_trylock_uncounted(lock);
     if (!acquired)
         VFORK_LOCK_NOTE(-1);
+    else
+        vge_note(lock, 2, __builtin_return_address(0));
     return acquired;
 }
 
@@ -965,6 +1005,7 @@ d_r_mutex_unlock(mutex_t *lock)
 
     ASSERT(lock->lock_requests > LOCK_FREE_STATE && "lock not owned");
     DEADLOCK_AVOIDANCE_UNLOCK(lock, ownable);
+    vge_note(lock, 3, __builtin_return_address(0));
 
     /* if we were not the last one to hold the lock,
        (i.e. final value is not LOCK_FREE_STATE)
@@ -983,6 +1024,7 @@ d_r_mutex_hand_over(mutex_t *lock)
 {
     ASSERT(lock->lock_requests > LOCK_FREE_STATE && "lock not owned");
     DEADLOCK_AVOIDANCE_UNLOCK(lock, LOCK_OWNABLE);
+    vge_note(lock, 4, __builtin_return_address(0));
 }
 
 /* The caller now owns a held lock: one handed over, or whose owner died. */
@@ -995,6 +1037,7 @@ d_r_mutex_take_over(mutex_t *lock)
     lock->owning_dcontext = NULL;
 #endif
     DEADLOCK_AVOIDANCE_LOCK(lock, true, LOCK_OWNABLE);
+    vge_note(lock, 5, __builtin_return_address(0));
 }
 
 /* releases any associated kernel objects */
