@@ -535,6 +535,9 @@ typedef struct _thread_sig_info_t {
      * waits in the kernel behind the app's instances.
      */
     volatile bool suspend_synch_wants_in;
+    /* lab counters (diag-c-cnt) */
+    int lab_rec, lab_max, lab_bp, lab_bpu, lab_bpr, lab_bpm, lab_hdrop;
+    uint64 lab_t0;
     bool nested_pending_ok;
     /* What receive_pending_signal() blocked in the kernel while it runs. */
     kernel_sigset_t receive_blocked;

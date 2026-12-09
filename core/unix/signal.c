@@ -2300,6 +2300,8 @@ signal_thread_exit(dcontext_t *dcontext, bool other_thread)
 {
     thread_sig_info_t *info = (thread_sig_info_t *)dcontext->signal_field;
     int i;
+    if (info->lab_rec > 0 || info->lab_hdrop > 0)
+        lab_print(info, "LABZ");
 
     /* i#1012: DR's signal handler should always be installed before this point.
      */
@@ -6432,6 +6434,27 @@ process_held_qualifies(dcontext_t *dcontext, thread_sig_info_t *info, int sig,
 #endif
 
 static void
+lab_print(thread_sig_info_t *info, const char *tag)
+{
+    print_file(STDERR,
+               "%s tid=%d ms=%d rec=%d pending=%d max=%d bp=%d bpu=%d bpr=%d bpm=%d "
+               "hdrop=%d proc=%d\n",
+               tag, get_sys_thread_id(), (int)(query_time_millis() - info->lab_t0),
+               info->lab_rec, info->num_pending, info->lab_max, info->lab_bp,
+               info->lab_bpu, info->lab_bpr, info->lab_bpm, info->lab_hdrop,
+               info->sighand == NULL ? -1 : info->sighand->num_pending_suspend);
+}
+
+static void
+lab_tick(thread_sig_info_t *info)
+{
+    if (info->lab_t0 == 0)
+        info->lab_t0 = query_time_millis();
+    if (((info->lab_rec + info->lab_hdrop) & 65535) == 0)
+        lab_print(info, "LABP");
+}
+
+static void
 record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
                       sigframe_rt_t *frame, bool forged, byte *access_address)
 {
@@ -6493,6 +6516,8 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
         return;
     }
     if (sig == SUSPEND_SIGNAL && app48_capped(info)) {
+        info->lab_hdrop++;
+        lab_tick(info);
         /* Natively the kernel would have refused it to the sender (EAGAIN). */
         LOG(THREAD, LOG_ASYNCH, 2, "app's signal %d past RLIMIT_SIGPENDING: dropped\n",
             sig);
@@ -6988,6 +7013,12 @@ record_pending_signal(dcontext_t *dcontext, int sig, kernel_ucontext_t *ucxt,
             pending_count(info, sig, 1);
             overflow_block(info, sig, ucxt);
             suspend_backlog_block(info, sig, ucxt);
+            if (sig == SUSPEND_SIGNAL) {
+                info->lab_rec++;
+                if (info->num_pending > info->lab_max)
+                    info->lab_max = info->num_pending;
+                lab_tick(info);
+            }
             if (info->num_pending > DYNAMO_OPTION(max_pending_signals) &&
                 !info->multiple_pending_units)
                 info->multiple_pending_units = true;
@@ -9466,8 +9497,11 @@ receive_unblock(thread_sig_info_t *info)
         /* Our suspend signal's backlog (suspend_backlog_block()) is down to half. */
         bool drained = sig == SUSPEND_SIGNAL ? info->num_pending <= SUSPEND_BACKLOG / 2
                                              : half_empty || info->sigpending[sig] == NULL;
-        if (drained)
+        if (drained) {
             kernel_sigdelset(&info->overflow_blocked, sig);
+            if (sig == SUSPEND_SIGNAL)
+                info->lab_bpu++;
+        }
     }
     kernel_mask_apply(info);
 }
@@ -9499,6 +9533,7 @@ suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt)
         return;
     kernel_sigaddset(SIGMASK_FROM_UCXT(ucxt), sig);
     kernel_sigaddset(&info->overflow_blocked, sig);
+    info->lab_bp++;
 }
 
 /* A sigreturn to a context that blocks our suspend signal: the app's instances pending
@@ -9513,6 +9548,7 @@ suspend_backlog_release_if_app_blocks(thread_sig_info_t *info)
         kernel_sigismember(&info->app_sigblocked, SUSPEND_SIGNAL)) {
         kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
         kernel_mask_apply(info);
+        info->lab_bpm++;
     }
 }
 
@@ -9595,6 +9631,7 @@ signal_suspend_backlog_release(int sysnum)
         return;
     kernel_sigdelset(&info->overflow_blocked, SUSPEND_SIGNAL);
     kernel_mask_apply(info);
+    info->lab_bpr++;
 }
 
 /* A synch initiator about to wait for target's suspend (os_thread_suspend_common(),
