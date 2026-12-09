@@ -1573,6 +1573,99 @@ os_group_ending(void)
     return process_end_tid != 0 && get_process_id() == pid_cached;
 }
 
+/* Set by the claimant ending pid_cached's group, which shares memory with another
+ * group, right before the kernel ends it with thread_initexit_lock held
+ * (os_group_end_keep_lock()).  Cleared by the waiter that takes the lock over.
+ */
+DECLARE_NEVERPROT_VAR(static volatile int group_end_lock_kept, 0);
+
+/* Called by the claimant (os_group_ending()) right before it ends its group, holding
+ * only thread_initexit_lock, which it keeps (exit_other_threads_in_group()): a new
+ * thread of the group that took the lock after it would die holding it, as the kernel's
+ * kill lands at its next kernel entry, and the other group would wait on it forever.
+ * Kept, such a thread waits on the lock holding nothing, and a waiter of the other
+ * group takes it over once our group is gone.  From here on we only make syscalls.
+ */
+void
+os_group_end_keep_lock(dcontext_t *dcontext)
+{
+    ASSERT(os_group_ending());
+    ASSERT_OWN_MUTEX(true, &thread_initexit_lock);
+#ifdef DEADLOCK_AVOIDANCE
+    ASSERT(dcontext->thread_owned_locks == NULL ||
+           thread_owns_one_lock(dcontext, &thread_initexit_lock));
+#endif
+    LOG(THREAD, LOG_THREADS, 1, "ending group " PIDFMT " keeping thread_initexit_lock\n",
+        get_process_id());
+    /* Owned by no one in debug builds' tracking, for the waiter's take-over. */
+    d_r_mutex_hand_over(&thread_initexit_lock);
+    group_end_lock_kept = 1;
+}
+
+#ifdef LINUX
+/* Set before the first clone that makes a thread group sharing our memory (a vfork
+ * child): only then can a waiter on thread_initexit_lock be in another group than
+ * pid_cached's, and only such a waiter takes the lock over (group_end_lock_take_over()).
+ */
+DECLARE_NEVERPROT_VAR(static volatile int vm_group_seen, 0);
+
+/* Whether pid_cached's group is gone, for a waiter in another group sharing our memory.
+ * The kernel reparents a child only after the last thread of its parent's group exits;
+ * a group that is not our parent is gone once its leader is a zombie or reaped.  Raw
+ * syscalls only: we are in a lock wait.
+ */
+static bool
+vm_group_gone(void)
+{
+    char path[32], buf[512], *state = NULL;
+    file_t fd;
+    ssize_t n, i;
+    if (get_parent_id() == pid_cached)
+        return false;
+    snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/stat", pid_cached);
+    NULL_TERMINATE_BUFFER(path);
+    fd = open_syscall(path, O_RDONLY, 0);
+    if (fd < 0)
+        return fd == -ENOENT || fd == -ESRCH;
+    n = dynamorio_syscall(SYS_read, 3, fd, buf, sizeof(buf));
+    close_syscall(fd);
+    if (n <= 0)
+        return n == -ESRCH;
+    /* "pid (comm) S ...": comm can hold ')', the state follows the last one. */
+    for (i = 0; i < n - 2; i++) {
+        if (buf[i] == ')')
+            state = &buf[i + 2];
+    }
+    return state != NULL && (*state == 'Z' || *state == 'X');
+}
+
+/* For a waiter on thread_initexit_lock in a group other than pid_cached's, between waits:
+ * whether it now owns the lock, kept by the claimant ending pid_cached's group
+ * (os_group_end_keep_lock()).  Once that group is gone, or the lock has been kept for
+ * 5 s (a group stuck in its end, as in a slow core dump), one waiter takes it over;
+ * kept_since is when this waiter first saw it kept.
+ */
+static bool
+group_end_lock_take_over(mutex_t *lock, uint64 *kept_since)
+{
+    uint64 now;
+    if (group_end_lock_kept == 0)
+        return false;
+    now = query_time_millis();
+    if (*kept_since == 0)
+        *kept_since = now;
+    if (!vm_group_gone() && now - *kept_since < 5000)
+        return false;
+    if (!atomic_compare_exchange_int(&group_end_lock_kept, 1, 0))
+        return false;
+    /* Contended, so that our unlock wakes any other waiter.  Dead waiters of the ended
+     * group leave no count: lock_requests is a state, not a count.
+     */
+    atomic_exchange_int(&lock->lock_requests, LOCK_CONTENDED_STATE);
+    return true;
+}
+#endif
+
 /* Called by a thread about to end itself after the exit: if it is the one ending the
  * process, the others wait for it, so it ends the process the way it claimed.
  */
@@ -2947,6 +3040,7 @@ os_fork_init(dcontext_t *dcontext)
     pid_cached = get_process_id();
     /* A claim to end the parent (os_end_process_first()) is not ours. */
     process_end_tid = 0;
+    group_end_lock_kept = 0;
     get_application_pid_helper(true);
     get_application_name_helper(true, true /* not important */);
 
@@ -7969,10 +8063,11 @@ exit_other_threads_in_group_pass(bool valid_mcontext)
  * DR running for another group, as a vfork child does.  Until none is left: a thread past
  * the check in dynamo_thread_init() when our end was claimed (os_end_process_first())
  * adds its record later, and the kernel must end the group with none of our locks held,
- * as the vfork child will need them.
+ * as the vfork child will need them.  With keep_locked, for the claimant about to end
+ * the group, returns holding thread_initexit_lock: see os_group_end_keep_lock().
  */
 void
-exit_other_threads_in_group(bool valid_mcontext)
+exit_other_threads_in_group(bool valid_mcontext, bool keep_locked)
 {
     int pass;
     d_r_mutex_lock(&thread_initexit_lock);
@@ -7981,7 +8076,12 @@ exit_other_threads_in_group(bool valid_mcontext)
         if (!exit_other_threads_in_group_pass(valid_mcontext))
             break;
     }
-    d_r_mutex_unlock(&thread_initexit_lock);
+    /* For the claimant ending the group: a new thread past the check in
+     * dynamo_thread_init() would take the lock after us and die holding it
+     * (os_group_end_keep_lock()).
+     */
+    if (!keep_locked)
+        d_r_mutex_unlock(&thread_initexit_lock);
 }
 
 /* XXX: Discover libc type at runtime and use appropriate stdfile_t variant
@@ -8131,12 +8231,16 @@ handle_exit(dcontext_t *dcontext)
                 "threads in group\n",
                 get_process_id(), d_r_get_thread_id());
             /* Set where we are to handle reciprocal syncs */
+            /* A vfork child goes on to its cleanup instead, which needs the lock. */
+            bool claimant = os_group_ending();
             copy_mcontext(mc, &mcontext);
             mc->pc = SYSCALL_PC(dcontext);
-            exit_other_threads_in_group(true /*valid mcontext*/);
+            exit_other_threads_in_group(true /*valid mcontext*/, claimant);
             /* Our group ends with a vfork child alive (signal_end_group()). */
-            if (os_group_ending())
+            if (claimant) {
+                os_group_end_keep_lock(dcontext);
                 signal_end_group(0, (int)sys_param(dcontext, 0));
+            }
             copy_mcontext(&mcontext, mc);
         }
     }
@@ -8583,6 +8687,8 @@ handle_clone_pre(dcontext_t *dcontext)
             sys_param(dcontext, 3), sys_param(dcontext, 4));
     }
     handle_clone(dcontext, flags);
+    if (TESTANY(CLONE_VM, flags) && !TESTANY(CLONE_THREAD, flags))
+        vm_group_seen = 1; /* Before the child runs. */
     if ((flags & CLONE_VM) == 0) {
         LOG(THREAD, LOG_SYSCALLS, 1, "\tWARNING: CLONE_VM not set!\n");
     }
@@ -9097,6 +9203,7 @@ pre_system_call(dcontext_t *dcontext)
         uint flags = CLONE_VFORK | CLONE_VM | SIGCHLD;
         LOG(THREAD, LOG_SYSCALLS, 2, "syscall: vfork\n");
         handle_clone(dcontext, flags);
+        vm_group_seen = 1;
         cleanup_after_vfork_execve(dcontext);
 
         /* save for post_system_call, treated as if SYS_clone */
@@ -12182,6 +12289,14 @@ mutex_wait_contended_lock(mutex_t *lock, priv_mcontext_t *mc)
 #ifndef LINUX /* we actually don't use this for Linux: see below */
         KSYNCH_TYPE *event = mutex_get_contended_event(lock);
         ASSERT(event != NULL && ksynch_var_initialized(event));
+#else
+        /* A waiter in a group other than pid_cached's (a vfork child) can find the lock
+         * kept by a group that ended holding it (os_group_end_keep_lock()): it checks
+         * between waits of 10 ms.
+         */
+        bool vm_waiter = lock == &thread_initexit_lock && vm_group_seen != 0 &&
+            get_process_id() != pid_cached;
+        uint64 kept_since = 0;
 #endif
         while (atomic_exchange_int(&lock->lock_requests, LOCK_CONTENDED_STATE) !=
                LOCK_FREE_STATE) {
@@ -12201,16 +12316,21 @@ mutex_wait_contended_lock(mutex_t *lock, priv_mcontext_t *mc)
              * change w/o someone acquiring the lock, b/c
              * mutex_notify_released_lock() sets lock_requests to LOCK_FREE_STATE.
              */
-            res = ksynch_wait(&lock->lock_requests, LOCK_CONTENDED_STATE, 0);
+            res = ksynch_wait(&lock->lock_requests, LOCK_CONTENDED_STATE,
+                              vm_waiter ? 10 : 0);
 #else
             res = ksynch_wait(event, 0, 0);
 #endif
-            if (res != 0 && res != -EWOULDBLOCK)
+            if (res != 0 && res != -EWOULDBLOCK && res != -ETIMEDOUT)
                 os_thread_yield();
             if (set_client_safe_for_synch)
                 dcontext->client_data->client_thread_safe_for_synch = false;
             if (mc != NULL)
                 set_synch_state(dcontext, THREAD_SYNCH_NONE);
+#ifdef LINUX
+            if (vm_waiter && group_end_lock_take_over(lock, &kept_since))
+                break;
+#endif
 
             /* we don't care whether properly woken (res==0), var mismatch
              * (res==-EWOULDBLOCK), or error: regardless, someone else

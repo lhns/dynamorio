@@ -598,6 +598,8 @@ byte *
 get_clone_record_dstack(void *record);
 void
 os_end_process_first(dcontext_t *dcontext, int sig, int status);
+void
+os_group_end_keep_lock(dcontext_t *dcontext);
 #ifdef LINUX
 volatile int *
 get_clone_record_vfork_counted(void *record);
