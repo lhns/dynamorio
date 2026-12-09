@@ -331,6 +331,9 @@ static void
 suspend_backlog_block(thread_sig_info_t *info, int sig, kernel_ucontext_t *ucxt);
 
 static void
+lab_print(thread_sig_info_t *info, const char *tag);
+
+static void
 suspend_backlog_release_if_app_blocks(thread_sig_info_t *info);
 
 static void
