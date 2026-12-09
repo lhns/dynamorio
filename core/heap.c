@@ -2829,6 +2829,7 @@ release_memory_and_update_areas(app_pc p, size_t size, bool decommit, bool remov
                                 which_vmm_t which)
 {
     heap_error_code_t error_code;
+    bool fresh = !self_owns_dynamo_vm_area_lock(); /* lab */
     /* these two operations need to be atomic wrt DR area updates */
     dynamo_vm_areas_lock(); /* if already hold lock this is a nop */
     /* ref case 3035, we must remove from dynamo_areas before we free in case
@@ -2837,6 +2838,19 @@ release_memory_and_update_areas(app_pc p, size_t size, bool decommit, bool remov
      *  would lead to errors in the list when we finally did remove it)
      */
     update_dynamo_areas_on_release(p, p + size, remove_vm);
+    /* Lab: memory in the vmm reservation is not in dynamo_areas, and its blocks go
+     * back (vmm_heap_free_blocks(), under the vmm's own lock) only after the
+     * decommit, so no other thread can get them meanwhile.
+     */
+    if (fresh && is_vmm_reserved_address(p, size, NULL, NULL)) {
+        dynamo_vm_areas_unlock();
+        if (decommit)
+            vmm_heap_decommit(p, size, &error_code, which);
+        else
+            vmm_heap_free(p, size, &error_code, which);
+        ASSERT(error_code == HEAP_ERROR_SUCCESS);
+        return;
+    }
     if (decommit)
         vmm_heap_decommit(p, size, &error_code, which);
     else
@@ -3687,6 +3701,8 @@ heap_create_unit(thread_units_t *tu, size_t size, bool must_be_new)
      * DR area lock before heap_unit_lock
      */
     ASSERT(safe_to_allocate_or_free_heap_units());
+    /* Lab (lab-heapcommit): whether we take dynamo_vm_areas_lock here, or a caller holds it. */
+    bool fresh = !self_owns_dynamo_vm_area_lock();
     dynamo_vm_areas_lock();
     /* take from dead list if possible */
     acquire_recursive_lock(&heap_unit_lock);
@@ -3724,9 +3740,17 @@ heap_create_unit(thread_units_t *tu, size_t size, bool must_be_new)
          */
         if (commit_size > size)
             commit_size = size;
+        /* Lab: no unit list holds the new unit until it is linked below, and a unit in
+         * the vmm reservation is never in dynamo_areas, so the reserve (which takes
+         * dynamo_vm_areas_lock itself) and the commit's mprotect need neither lock.
+         */
+        if (fresh)
+            dynamo_vm_areas_unlock();
         u = (heap_unit_t *)get_guarded_real_memory(size, commit_size,
                                                    MEMPROT_READ | MEMPROT_WRITE, false,
                                                    true, NULL, tu->which _IF_DEBUG(""));
+        if (fresh)
+            dynamo_vm_areas_lock();
         /* XXX: handle low memory conditions by freeing units, + fcache units? */
         ASSERT(u);
         LOG(GLOBAL, LOG_HEAP, 2, "New heap unit: " PFX "-" PFX "\n", u,
@@ -3806,6 +3830,7 @@ heap_free_unit(heap_unit_t *unit, dcontext_t *dcontext)
      * DR area lock before heap_unit_lock
      */
     ASSERT(safe_to_allocate_or_free_heap_units());
+    bool fresh = !self_owns_dynamo_vm_area_lock(); /* lab, as in heap_create_unit() */
     dynamo_vm_areas_lock();
     acquire_recursive_lock(&heap_unit_lock);
 
@@ -3859,6 +3884,14 @@ heap_free_unit(heap_unit_t *unit, dcontext_t *dcontext)
         LOG(GLOBAL, LOG_HEAP, 1,
             "\tfreeing excess dead unit " PFX "-" PFX " [-" PFX "]\n", unit,
             UNIT_COMMIT_END(unit), UNIT_RESERVED_END(unit));
+        /* Lab: unlinked from every list, so only we can see it; the release takes
+         * dynamo_vm_areas_lock itself where it needs it.
+         */
+        if (fresh) {
+            dynamo_vm_areas_unlock();
+            really_free_unit(unit);
+            return;
+        }
         really_free_unit(unit);
     }
     /* XXX: shrink lock-held path if we see contention */
