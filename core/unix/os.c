@@ -1609,41 +1609,127 @@ os_group_end_keep_lock(dcontext_t *dcontext)
  */
 DECLARE_NEVERPROT_VAR(static volatile int vm_group_seen, 0);
 
-/* Whether pid_cached's group is gone, for a waiter in another group sharing our memory.
- * The kernel reparents a child only after the last thread of its parent's group exits;
- * a group that is not our parent is gone once its leader is a zombie or reaped.  Raw
- * syscalls only: we are in a lock wait.
+/* Reads up to size bytes of a /proc file with raw syscalls (we are in a lock wait):
+ * returns the count, or a negative errno.
+ */
+static ssize_t
+vm_group_read_proc(const char *path, char *buf, size_t size)
+{
+    ssize_t n;
+    file_t fd = open_syscall(path, O_RDONLY, 0);
+    if (fd < 0)
+        return fd;
+    n = dynamorio_syscall(SYS_read, 3, fd, buf, size);
+    close_syscall(fd);
+    return n;
+}
+
+/* The state letter of /proc/<pid>/task/<tid>/stat (tid 0: /proc/<pid>/stat), 0 if that
+ * task is gone, '?' if it cannot be read.  "pid (comm) S ...": comm can hold ')'.
+ */
+static char
+vm_group_task_state(process_id_t pid, thread_id_t tid)
+{
+    char path[64], buf[512];
+    ssize_t n, i;
+    char state = '?';
+    if (tid == 0)
+        snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/stat", pid);
+    else
+        snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/task/%d/stat", pid, tid);
+    NULL_TERMINATE_BUFFER(path);
+    n = vm_group_read_proc(path, buf, sizeof(buf));
+    if (n == -ENOENT || n == -ESRCH)
+        return 0;
+    for (i = 0; i < n - 2; i++) {
+        if (buf[i] == ')')
+            state = buf[i + 2];
+    }
+    return state;
+}
+
+/* Whether /proc is ours to read pids from: mounted, and for our pid namespace. */
+static bool
+vm_group_proc_usable(void)
+{
+    char buf[32];
+    ssize_t n = vm_group_read_proc("/proc/self/stat", buf, sizeof(buf) - 1);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    return strtoul(buf, NULL, 10) == (ulong)get_process_id();
+}
+
+/* Whether pid_cached's group is gone, for a waiter in another group sharing our memory:
+ * every thread of it has exited.  While we are its child, it is not: the kernel
+ * reparents us only after its last thread exits.  Otherwise each of its tasks must be a
+ * zombie or dead (a leader that called pthread_exit is a zombie while its group runs).
+ * Without a /proc of our own we cannot tell, and say no.
  */
 static bool
 vm_group_gone(void)
 {
-    char path[32], buf[512], *state = NULL;
+    char path[48];
+    dir_iterator_t iter;
     file_t fd;
-    ssize_t n, i;
-    if (get_parent_id() == pid_cached)
+    bool gone = true;
+    if (get_parent_id() == pid_cached || !vm_group_proc_usable())
         return false;
-    snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/stat", pid_cached);
+    snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/task", pid_cached);
     NULL_TERMINATE_BUFFER(path);
-    fd = open_syscall(path, O_RDONLY, 0);
+    fd = open_syscall(path, O_RDONLY | O_DIRECTORY, 0);
+    if (fd == -ENOENT || fd == -ESRCH)
+        return true; /* Reaped. */
     if (fd < 0)
-        return fd == -ENOENT || fd == -ESRCH;
-    n = dynamorio_syscall(SYS_read, 3, fd, buf, sizeof(buf));
-    close_syscall(fd);
-    if (n <= 0)
-        return n == -ESRCH;
-    /* "pid (comm) S ...": comm can hold ')', the state follows the last one. */
-    for (i = 0; i < n - 2; i++) {
-        if (buf[i] == ')')
-            state = &buf[i + 2];
+        return false;
+    os_dir_iterator_start(&iter, fd);
+    while (gone && os_dir_iterator_next(&iter)) {
+        thread_id_t tid = (thread_id_t)strtoul(iter.name, NULL, 10);
+        char state;
+        if (tid <= 0)
+            continue; /* "." and "..". */
+        state = vm_group_task_state(pid_cached, tid);
+        gone = state == 0 || state == 'Z' || state == 'X';
     }
-    return state != NULL && (*state == 'Z' || *state == 'X');
+    if (iter.end < 0)
+        gone = false;
+    close_syscall(fd);
+    return gone;
+}
+
+/* Whether the claimant that kept the lock (process_end_tid) can no longer run DR code:
+ * past its kill (a zombie, gone, in uninterruptible sleep) or dumping core, as a group
+ * stuck in its end does.  A stopped or traced claimant can still go on to the kill.
+ */
+static bool
+vm_group_claimant_done(void)
+{
+    char path[48], buf[2048];
+    ssize_t n;
+    const char *dump;
+    char state;
+    if (!vm_group_proc_usable())
+        return false;
+    state = vm_group_task_state(pid_cached, (thread_id_t)process_end_tid);
+    if (state == 0 || state == 'Z' || state == 'X' || state == 'D')
+        return true;
+    snprintf(path, BUFFER_SIZE_ELEMENTS(path), "/proc/%d/status", pid_cached);
+    NULL_TERMINATE_BUFFER(path);
+    n = vm_group_read_proc(path, buf, sizeof(buf) - 1);
+    if (n <= 0)
+        return false;
+    buf[n] = '\0';
+    dump = strstr(buf, "CoreDumping:");
+    return dump != NULL && strtoul(dump + strlen("CoreDumping:"), NULL, 10) == 1;
 }
 
 /* For a waiter on thread_initexit_lock in a group other than pid_cached's, between waits:
  * whether it now owns the lock, kept by the claimant ending pid_cached's group
- * (os_group_end_keep_lock()).  Once that group is gone, or the lock has been kept for
- * 5 s (a group stuck in its end, as in a slow core dump), one waiter takes it over;
- * kept_since is when this waiter first saw it kept.
+ * (os_group_end_keep_lock()).  Once that group is gone, one waiter takes it over.  A
+ * group stuck in its end, as in a slow core dump, can take long to go: after 5 s of
+ * seeing the lock kept (kept_since), a waiter takes it over once the claimant cannot
+ * run DR code any more.  A late new thread of the group still waiting on the lock would
+ * take it after us and die holding it.
  */
 static bool
 group_end_lock_take_over(mutex_t *lock, uint64 *kept_since)
@@ -1654,7 +1740,7 @@ group_end_lock_take_over(mutex_t *lock, uint64 *kept_since)
     now = query_time_millis();
     if (*kept_since == 0)
         *kept_since = now;
-    if (!vm_group_gone() && now - *kept_since < 5000)
+    if (!vm_group_gone() && (now - *kept_since < 5000 || !vm_group_claimant_done()))
         return false;
     if (!atomic_compare_exchange_int(&group_end_lock_kept, 1, 0))
         return false;
