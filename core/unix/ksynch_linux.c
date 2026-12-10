@@ -117,6 +117,7 @@ ksynch_wait(volatile int *futex, int mustbe, int timeout_ms)
 {
     ptr_int_t res;
     ASSERT(ALIGNED(futex, sizeof(int)));
+    signal_suspend_backlog_release(-1);
     if (kernel_futex_support) {
         /* XXX: Having debug timeout like win32 os_wait_event() would be useful */
         struct timespec timeout;

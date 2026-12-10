@@ -4212,6 +4212,7 @@ os_heap_get_commit_limit(size_t *commit_used, size_t *commit_limit)
 void
 os_thread_yield(void)
 {
+    signal_suspend_backlog_release(-1);
 #ifdef MACOS
     /* XXX i#1291: use raw syscall instead */
     swtch_pri(0);
@@ -4285,6 +4286,7 @@ os_thread_sleep(uint64 milliseconds)
     int count = 0;
 #endif
     struct timespec req;
+    signal_suspend_backlog_release(-1);
     req.tv_sec = (milliseconds / 1000);
     /* docs say can go up to 1000000000, but doesn't work on FC9 */
     req.tv_nsec = (milliseconds % 1000) * 1000000;
@@ -4414,6 +4416,10 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
             return false;
         }
     }
+    /* A target holding the app's instances of our suspend signal back in the kernel
+     * would never take our suspend: it is let in (again on each wait below).
+     */
+    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, false);
     /* we can unlock before the wait loop b/c we're using a separate "resumed"
      * int and os_thread_resume holds the lock across its wait.  this way a resume
      * can proceed as soon as the suspended thread is suspended, before the
@@ -4457,6 +4463,7 @@ os_thread_suspend_common(thread_record_t *tr, bool *abandoned)
         if (ksynch_get_value(&ostd->suspended) == 0) {
             /* If it still has to wait, give up the cpu. */
             os_thread_yield();
+            signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, true);
         }
     }
     return true;
@@ -4517,7 +4524,9 @@ os_thread_terminate(thread_record_t *tr)
     /* Even if the thread is currently suspended, it's simpler to send it
      * another signal than to resume it.
      */
-    return send_suspend_signal(tr, tr->pid, tr->id);
+    bool res = send_suspend_signal(tr, tr->pid, tr->id);
+    signal_suspend_backlog_kick(tr->dcontext, tr->pid, tr->id, false);
+    return res;
 }
 
 #ifdef LINUX
@@ -8761,6 +8770,7 @@ pre_system_call(dcontext_t *dcontext)
      * in syscall itself)
      */
     dcontext->sys_num = os_normalized_sysnum((int)MCXT_SYSNUM_REG(mc), NULL, dcontext);
+    signal_suspend_backlog_release(dcontext->sys_num);
     /* A new syscall: the thread has left any it was interrupted in. */
     signal_forget_syscall_restart(dcontext);
 #if defined(LINUX) && defined(X86) && defined(X64)
@@ -10515,6 +10525,7 @@ post_system_call(dcontext_t *dcontext)
     priv_mcontext_t *mc = get_mcontext(dcontext);
     /* registers have been clobbered, so sysnum is kept in dcontext */
     int sysnum = dcontext->sys_num;
+    signal_suspend_backlog_syscall_end(dcontext);
     /* We expect most syscall failures to return < 0, so >= 0 is success.
      * Some syscall return addresses that have the sign bit set and so
      * appear to be failures but are not. They are handled on a

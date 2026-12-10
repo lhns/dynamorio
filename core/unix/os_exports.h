@@ -522,6 +522,13 @@ receive_pending_signal(dcontext_t *dcontext);
 void
 signal_check_receive_unblocked(dcontext_t *dcontext);
 void
+signal_suspend_backlog_release(int sysnum);
+void
+signal_suspend_backlog_syscall_end(dcontext_t *dcontext);
+void
+signal_suspend_backlog_kick(dcontext_t *target, process_id_t pid, thread_id_t tid,
+                            bool always);
+void
 os_syscall_eintr_pre_post(dcontext_t *dcontext);
 bool
 os_restart_interrupted_syscall(dcontext_t *dcontext);
