@@ -1586,8 +1586,7 @@ os_end_process_if_claimed(void)
          * a handler that blocks it, where a kill to the process would stay pending.
          */
         set_default_signal_action(process_end_signal); /* Also unblocks it. */
-        dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(),
-                          process_end_signal);
+        signal_send_fatal(process_end_signal);
         exit_process_syscall(128 + process_end_signal);
     }
     exit_process_syscall(process_end_status);

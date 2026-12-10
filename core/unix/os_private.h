@@ -397,6 +397,8 @@ void
 os_end_process_if_claimed(void);
 void
 signal_end_group(int sig, int status);
+void
+signal_send_fatal(int sig);
 /* Our process's pid, re-cached after a fork; a vfork child's differs. */
 extern pid_t pid_cached;
 void

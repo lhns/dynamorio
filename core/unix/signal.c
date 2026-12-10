@@ -8741,6 +8741,38 @@ signal_fast_exit(void)
         set_exit_signal_action(exit_kill_signal);
 }
 
+/* Sends sig to this thread, or with the process-wide kill() where the thread-directed
+ * send is refused.  A real-time signal sent to a thread is a queue entry, which the
+ * kernel refuses (EAGAIN) at a full RLIMIT_SIGPENDING queue; kill() of it is not (as
+ * SI_USER the entry is dropped and the signal only set pending).  Only the thread
+ * ending the process is left, so the process-wide send lands on it: the status is the
+ * signal's, not the 128+sig an exit_group() shows.
+ */
+void
+signal_send_fatal(int sig)
+{
+    if (dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(), sig) != 0)
+        dynamorio_syscall(SYS_kill, 2, get_process_id(), sig);
+}
+
+/* Queues sig with info to this thread, where it stays pending while blocked.  As in
+ * signal_send_fatal(), a real-time signal's queue entry is refused at a full queue
+ * but not as SI_USER: retried so, it differs only in its siginfo.
+ */
+static bool
+requeue_to_self(int sig, kernel_siginfo_t *info)
+{
+    if (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                          get_sys_thread_id(), sig, info) == 0)
+        return true;
+    if (!sig_is_real_time(sig))
+        return false;
+    kernel_siginfo_t user = *info;
+    user.si_code = SI_USER;
+    return dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
+                             get_sys_thread_id(), sig, &user) == 0;
+}
+
 /* Ends our group, which shares our memory with another (a vfork child or its parent),
  * once its other threads are gone (exit_other_threads_in_group()): with sig, as its
  * default action, or else status.  Without our own cleanup, as the kernel ends us
@@ -8759,7 +8791,7 @@ signal_end_group(int sig, int status)
         kernel_sigemptyset(&set);
         kernel_sigaddset(&set, sig);
         sigprocmask_syscall(SIG_UNBLOCK, &set, NULL, sizeof(set));
-        dynamorio_syscall(SYS_tgkill, 3, get_process_id(), get_sys_thread_id(), sig);
+        signal_send_fatal(sig);
         status = 128 + sig;
     }
     exit_process_syscall(status);
@@ -8820,8 +8852,12 @@ terminate_via_kill(dcontext_t *dcontext)
      * the status a shell shows for it (dynamorio_sys_exit_group()).
      */
     exit_fallback_status = 128 + (int)dcontext->sys_param0;
-    block_cleanup_and_terminate(dcontext, IF_LINUX_ELSE(SYS_tkill, SYS_kill),
-                                IF_LINUX_ELSE(get_sys_thread_id(),
+    /* A real-time signal is not sent to the thread: signal_send_fatal() says why. */
+    bool to_process = IF_LINUX_ELSE(sig_is_real_time((int)dcontext->sys_param0), true);
+    block_cleanup_and_terminate(dcontext,
+                                to_process ? SYS_kill : IF_LINUX_ELSE(SYS_tkill, SYS_kill),
+                                IF_LINUX_ELSE(to_process ? get_process_id()
+                                                         : get_sys_thread_id(),
                                               /* Pass -pid in case main thread has exited
                                                * in which case will get -ESRCH
                                                */
@@ -8955,8 +8991,7 @@ reraise_from_dispatch(dcontext_t *dcontext, int sig, sigframe_rt_t *frame)
     memset(&act, 0, sizeof(act));
     act.handler = (handler_t)SIG_DFL;
     if (sigaction_syscall(sig, &act, NULL) != 0 ||
-        dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
-                          get_sys_thread_id(), sig, &app_frame->info) != 0 ||
+        !requeue_to_self(sig, &app_frame->info) ||
         dynamorio_syscall(SYS_rt_sigpending, 2, &pending, sizeof(pending)) != 0 ||
         !kernel_sigismember(&pending, sig) || sigaction_syscall(sig, NULL, &act) != 0 ||
         act.handler != (handler_t)SIG_DFL)
@@ -9184,12 +9219,10 @@ execute_default_action(dcontext_t *dcontext, int sig, sigframe_rt_t *frame,
                     kernel_siginfo_t requeue = frame->info;
                     if (sig == SIGILL || sig == SIGFPE || sig == SIGTRAP)
                         requeue.si_addr = pc;
-                    if (dynamorio_syscall(SYS_rt_tgsigqueueinfo, 4, get_process_id(),
-                                          get_sys_thread_id(), sig, &requeue) != 0) {
+                    if (!requeue_to_self(sig, &requeue)) {
                         /* Never run on natively: take it here and now instead. */
                         sigprocmask_syscall(SIG_UNBLOCK, &block, NULL, sizeof(block));
-                        dynamorio_syscall(SYS_tgkill, 3, get_process_id(),
-                                          get_sys_thread_id(), sig);
+                        signal_send_fatal(sig);
                         exit_process_syscall(128 + sig);
                     }
                     /* we cannot re-enter the cache, which is freed by now */
