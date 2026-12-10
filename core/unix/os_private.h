@@ -305,7 +305,7 @@ bool
 is_last_thread_group(void);
 
 void
-exit_other_threads_in_group(bool valid_mcontext);
+exit_other_threads_in_group(bool valid_mcontext, bool keep_locked);
 
 bool
 os_thread_take_over(priv_mcontext_t *mc, kernel_sigset_t *sigset);
