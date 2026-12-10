@@ -1600,6 +1600,10 @@ os_group_end_keep_lock(dcontext_t *dcontext)
     /* Owned by no one in debug builds' tracking, for the waiter's take-over. */
     d_r_mutex_hand_over(&thread_initexit_lock);
     group_end_lock_kept = 1;
+#ifdef LINUX
+    /* Waiters of the other group see the flag now rather than at their next timeout. */
+    ksynch_wake_all(&thread_initexit_lock.lock_requests);
+#endif
 }
 
 #ifdef LINUX
@@ -12433,7 +12437,9 @@ mutex_wait_contended_lock(mutex_t *lock, priv_mcontext_t *mc)
 #else
         /* A waiter in a group other than pid_cached's (a vfork child) can find the lock
          * kept by a group that ended holding it (os_group_end_keep_lock()): it checks
-         * between waits of 10 ms.
+         * between timed waits, 10 ms once it is kept.  The claimant's wake on setting
+         * the flag can come between our check and our wait, so the wait stays timed
+         * (100 ms) before that too.
          */
         bool vm_waiter = lock == &thread_initexit_lock && vm_group_seen != 0 &&
             get_process_id() != pid_cached;
@@ -12458,7 +12464,7 @@ mutex_wait_contended_lock(mutex_t *lock, priv_mcontext_t *mc)
              * mutex_notify_released_lock() sets lock_requests to LOCK_FREE_STATE.
              */
             res = ksynch_wait(&lock->lock_requests, LOCK_CONTENDED_STATE,
-                              vm_waiter ? 10 : 0);
+                              !vm_waiter ? 0 : group_end_lock_kept != 0 ? 10 : 100);
 #else
             res = ksynch_wait(event, 0, 0);
 #endif
